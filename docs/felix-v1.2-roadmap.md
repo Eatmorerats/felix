@@ -113,18 +113,24 @@ The last point needs a new fixture: the same diff with the bug **fixed**.
 
 ## V4: Feature map per app
 
-One short file per user-facing feature, in the app's own repo: what it is, how a user reaches it, how to
-drive it, and what proves it worked. Start with the three to five features that would hurt most if
-broken. The format is in pstack's
-[example](https://github.com/cursor/plugins/tree/main/pstack/skills/create-verification-skill/references/feature-map-example)
-(MIT licence).
+Prototyped on 20 real PRs; results and limits are in
+[feature-map-assessment-2026-12.md](./feature-map-assessment-2026-12.md). Two parts:
 
-Coding agents use it to check their own work before a PR. Felix flows are then written from it.
+- **V4a, the list.** One short file per feature: how a user reaches it, what proves it worked, and its
+  starting points in the code, including webhooks and scheduled jobs. Useful on its own, because it shows
+  which features have no test.
+- **V4b, the impact report.** Felix traces changed functions to features and labels each `DIRECT`,
+  `SHARED`, `CORE` or `UNPLACED`. Advisory.
 
 **Draft acceptance criteria**
 - Each mapped feature has been driven once end to end, with evidence saved.
 - Each file states an observable end state, not "it works".
-- Anything that could not be reached is listed with the reason.
+- A PR changing one page's own code lists that feature as `DIRECT`.
+- A PR changing code the map cannot trace lists it as `UNPLACED`, never as "no features affected".
+- No check is skipped because of the map.
+- A listed starting point that no longer exists fails the map check, naming it.
+
+---
 
 ## V5: Scheduled explorer and mutation run
 
