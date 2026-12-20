@@ -45,7 +45,7 @@
 const { spawn } = require('child_process');
 const { logger } = require('./util/logger');
 const { joinUrl } = require('./util/url');
-const { buildFlows, resolveFlowOpts, runFlows } = require('./flows');
+const { buildFlows, resolveFlowOpts, runFlows, pickFlowEnv } = require('./flows');
 const { getPlaywrightChromium } = require('./preload');
 const { buildCleanEnv } = require('./util/env');
 
@@ -75,8 +75,36 @@ const DEFAULT_PAGE_LOAD = {
   navTimeoutMs: 20000,        // per-route navigation timeout
 };
 
-/** Normalize the drive config, filling defaults. Pure. */
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Refuse a page-load or flow setting Felix cannot understand. Pure, throws.
+ *
+ * Without this a typo reads as "off": `"pageLoad": true` spreads to nothing, the check vanishes,
+ * and the PR is VERIFIED while the owner believes pages are being opened. Same choice as an
+ * unknown isolation key: a setting that looks on and is not must stop the run. Only page loads and
+ * flows are policed, and only when drive is on, so a repo that uses neither is never affected.
+ */
+function assertBrowserConfig(d) {
+  if (!d.enabled) return;
+  const bad = (msg) => { throw new Error(`felix.config.json drive: ${msg} Refusing to run: the check would be silently off.`); };
+  for (const key of Object.keys(d)) {
+    const flat = key.toLowerCase().replace(/[^a-z]/g, '');
+    if (['pageload', 'pageloads'].includes(flat) && key !== 'pageLoad') bad(`unknown key "${key}", did you mean "pageLoad"?`);
+    if (['flow', 'flows'].includes(flat) && key !== 'flows') bad(`unknown key "${key}", did you mean "flows"?`);
+  }
+  if (d.flows !== undefined && !Array.isArray(d.flows)) bad('"flows" must be a list.');
+  if (d.pageLoad === undefined) return;
+  if (!isPlainObject(d.pageLoad)) bad('"pageLoad" must be an object such as { "enabled": true }.');
+  const unknown = Object.keys(d.pageLoad).filter((k) => !k.startsWith('$') && !(k in DEFAULT_PAGE_LOAD));
+  if (unknown.length) bad(`unknown pageLoad key(s): ${unknown.map((k) => `"${k}"`).join(', ')}.`);
+  if (d.pageLoad.enabled !== undefined && typeof d.pageLoad.enabled !== 'boolean') bad('"pageLoad.enabled" must be true or false.');
+  if (d.pageLoad.enabled && d.routes !== undefined && !Array.isArray(d.routes)) bad('"routes" must be a list.');
+}
+
+/** Normalize the drive config, filling defaults. Throws on an unreadable browser setting. Pure. */
 function resolveDrive(config = {}) {
+  assertBrowserConfig(config.drive || {});
   const d = { ...DEFAULT_DRIVE, ...(config.drive || {}) };
   if (!Array.isArray(d.routes) || d.routes.length === 0) d.routes = ['/'];
   d.pageLoad = { ...DEFAULT_PAGE_LOAD, ...(d.pageLoad || {}) };
@@ -403,7 +431,11 @@ async function driveApp({ cwd, env, plan }) {
         }
         if (wantsFlows) {
           logger.step('T1', `drive: ${plan.flows.length} interaction flow(s)`);
-          results.push(...await runFlows({ browser, skipReason, flows: plan.flows, opts: plan.flowOpts, env }));
+          // The stored test values go to the flow driver only: never to the app, never to the browser.
+          results.push(...await runFlows({
+            browser, skipReason, flows: plan.flows, opts: plan.flowOpts,
+            env: { ...env, ...pickFlowEnv(process.env) },
+          }));
         }
       } finally {
         if (browser) { try { await browser.close(); } catch (_) { /* already gone */ } }
@@ -466,5 +498,5 @@ function completeDriveRows(config, results) {
 module.exports = {
   DEFAULT_DRIVE, DEFAULT_PAGE_LOAD, resolveDrive, buildDrivePlan,
   interpretProbe, interpretPageLoad, joinUrl, driveApp, loadPages, launchBrowser, loadChromium,
-  wantsBrowser, completeDriveRows,
+  wantsBrowser, completeDriveRows, assertBrowserConfig,
 };

@@ -34,6 +34,8 @@ childProcess.spawn = function recordingSpawn(cmd, args, opts) {
 const FAKE_SECRET = 'live-test-secret-must-not-reach-a-child';
 process.env.FELIX_FAKE_SECRET = FAKE_SECRET;
 process.env.GITHUB_TOKEN = FAKE_SECRET;
+// Set where a real run has it: in Felix's own environment, not in the sandbox's.
+process.env.FELIX_FLOW_GOOD_PASSWORD = 'correct-horse';
 
 const { buildDrivePlan, driveApp } = require('../src/engine/drive');
 const { buildCleanEnv } = require('../src/engine/util/env');
@@ -103,7 +105,7 @@ async function drive(flows, extra = {}) {
   const { results } = await driveApp({
     cwd: process.cwd(),
     // What a real run passes: the clean allowlist env, never process.env.
-    env: { ...buildCleanEnv(), FELIX_FLOW_GOOD_PASSWORD: 'correct-horse' },
+    env: buildCleanEnv(),
     plan,
   });
   return results;
@@ -204,6 +206,7 @@ check('no process started during this run was handed Felix\'s secrets', async ()
   for (const s of spawned) {
     const dump = JSON.stringify(s.env);
     assert.ok(!dump.includes(FAKE_SECRET), `the secret reached ${s.cmd}`);
+    assert.ok(!('FELIX_FLOW_GOOD_PASSWORD' in s.env), `the flow password reached ${s.cmd}`);
     assert.ok(!('GITHUB_TOKEN' in s.env), `GITHUB_TOKEN reached ${s.cmd}`);
     assert.ok(!('FELIX_FAKE_SECRET' in s.env), `FELIX_FAKE_SECRET reached ${s.cmd}`);
   }

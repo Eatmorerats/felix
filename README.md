@@ -729,6 +729,7 @@ fenced on purpose:
 | `goto` takes a same-origin **path**, absolute URLs rejected | CI can't be turned into a beacon or an SSRF hop |
 | `valueEnv` may only name `FELIX_FLOW_*` vars | A PR can't type `OPENAI_API_KEY` into a page it controls |
 | Typed values are redacted everywhere (`fill #password ***`) | Credentials never reach the PR comment |
+| `FELIX_FLOW_*` values go only to the flow driver, never to the app or the browser's environment | Set them on the workflow job; use throwaway test accounts only, since the page they are typed into is the PR's |
 | A malformed flow is a hard **fail**, not a skip | A smoke test that quietly does nothing is worse than none |
 | Browser missing ⇒ required **"did not run"** row, never `VERIFIED` | A check the repo turned on must not pass by silence (a missing dev tool still never flips CRAP or the dependency check, which are advisory) |
 
@@ -748,6 +749,9 @@ would be a bypass lane. For the same reason it is not in `insufficientExempt`, a
 loop will not retry it: the fix is on the machine (install Playwright), not in the code. Drafts and
 docs-only PRs are still `SKIPPED`, and a failed install is still `INSUFFICIENT EVIDENCE`
 (`install_failed`).
+
+A browser setting Felix cannot read (`"pageLoad": true`, `"flows"` that is not a list, a misspelled
+key) stops the run with an error and no verdict, because reading it as "off" would hide the check.
 
 **In the GitHub Action,** a step called "Check whether this repo turned on browser checks" reads the
 **base** branch's `felix.config.json` over the API (never the checkout). Only when it asks for page

@@ -4969,10 +4969,10 @@ test('summary: not-run checks, failures and the empty cases', () => {
   });
   assert.match(lineOf(lines, 'Problems found'), /the project's own tests failed; the lint check reported problems \(advisory, does not change the verdict\)\./);
   const nc = lineOf(lines, 'Not checked');
-  assert.match(nc, /page `\/` was not opened in a browser \(it did not run\)/);
+  assert.match(nc, /page `\/` was not opened in a browser \(the reason is in the checks list below\)/);
   assert.match(nc, /no build step is configured/);
-  assert.match(nc, /the 1 acceptance criterion \(the AI judge did not run\)/);
-  assert.match(lineOf(lines, 'opinion'), /nothing\. The AI judge did not run\./);
+  assert.match(nc, /the 1 acceptance criterion \(there is no AI judge result\)/);
+  assert.match(lineOf(lines, 'opinion'), /nothing\. There is no AI judge result\./);
   assert.match(lineOf(lines, 'Proven'), /^- ✅ \*\*Proven by running:\*\* the dependencies installed\.$/);
   const bare = buildSummary({ verdict: 'INSUFFICIENT EVIDENCE', spec: null, tier1: [], tier3: null });
   assert.match(lineOf(bare, 'Proven'), /nothing\. Felix ran none of this code\./);
@@ -4983,7 +4983,7 @@ test('summary: the reason the judge did not run is fixed text chosen by cause', 
   const cases = {
     fork: /fork/, judge_unconfigured: /no AI judge key/, judge_error: /hit an error/, judge_unavailable_unknown: /no result/,
     spec_changed: /changed after/, attempts_exhausted: /all of its AI judge attempts/, spec_too_large: /too large/,
-    install_failed: /install failed/, something_new: /the AI judge did not run/,
+    install_failed: /install failed/, something_new: /there is no AI judge result/,
   };
   for (const [cause, re] of Object.entries(cases)) {
     const nc = lineOf(buildSummary({ verdict: 'INSUFFICIENT EVIDENCE', cause, spec: { hadRealSpec: true, total: 3 }, tier1: [], tier3: null }), 'Not checked');
@@ -5058,13 +5058,55 @@ atest('launchBrowser: a multi-line launch error is reduced to one short line', a
   assert.ok(!r.skipReason.includes('\n') && !r.skipReason.includes('ZZINJECT'));
   assert.ok(r.skipReason.length < 400);
 });
+test('browser config: a setting that looks on but is unreadable stops the run instead of reading as off', () => {
+  const on = (extra) => ({ drive: { enabled: true, startCommand: 'x', ...extra } });
+  for (const bad of [
+    { pageLoad: true }, { pageLoad: 'on' }, { pageLoad: ['x'] }, { pageLoad: null }, { pageLoad: { enable: true } },
+    { pageLoad: { enabled: 'true' } }, { flows: { name: 'one' } }, { flow: [] }, { pageload: { enabled: true } },
+    { page_load: { enabled: true } }, { pageLoad: { enabled: true }, routes: '/login' },
+  ]) {
+    assert.throws(() => wantsBrowser(on(bad)), /felix\.config\.json drive:/, JSON.stringify(bad));
+    assert.throws(() => buildDrivePlan(on(bad)), /Refusing to run/, JSON.stringify(bad));
+    // Drive is off: nothing was turned on, so nothing is refused.
+    assert.doesNotThrow(() => wantsBrowser({ drive: { ...on(bad).drive, enabled: false } }));
+  }
+  // Controls: the shipped example, with its comments, and a repo that only probes routes.
+  const ex = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'felix.config.example.json'), 'utf8'));
+  ex.drive.enabled = true; ex.drive.pageLoad.enabled = true;
+  assert.strictEqual(wantsBrowser(ex), true);
+  assert.strictEqual(wantsBrowser(on({ routes: '/login' })), false);
+});
+test('flow values: only FELIX_FLOW_* is picked, and a page cannot echo one into the report', () => {
+  const { pickFlowEnv, redactFlowValues } = require('../src/engine/flows');
+  const env = { FELIX_FLOW_PW: 'hunter2hunter2', GITHUB_TOKEN: 'no', FELIX_OTHER: 'no' };
+  assert.deepStrictEqual(pickFlowEnv(env), { FELIX_FLOW_PW: 'hunter2hunter2' });
+  const r = redactFlowValues({ status: 'fail', detail: 'page threw: hunter2hunter2', output: 'x hunter2hunter2 y' }, env);
+  assert.strictEqual(r.detail, 'page threw: ***');
+  assert.strictEqual(r.output, 'x *** y');
+  assert.strictEqual(r.status, 'fail');
+});
+test('a locally installed browser is found without setting any variable', () => {
+  const { defaultBrowsersPath } = require('../src/engine/preload');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'felix-bp-'));
+  try {
+    assert.strictEqual(defaultBrowsersPath({}, root), null);
+    fs.mkdirSync(path.join(root, '.felix-browsers'));
+    assert.strictEqual(defaultBrowsersPath({}, root), path.join(root, '.felix-browsers'));
+    assert.strictEqual(defaultBrowsersPath({ PLAYWRIGHT_BROWSERS_PATH: '/mine' }, root), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+test('summary: a skipped verdict that still ran checks (pre-flight) reports them', () => {
+  const s = buildSummary({ verdict: 'SKIPPED', cause: 'non_behavioral', spec: REAL_SPEC, tier1: T1_GOOD, tier3: null }).join('\n');
+  assert.ok(!s.includes('ran none of this code') && !s.includes('everything.'));
+  assert.ok(s.includes("the project's own tests passed"));
+});
 test('summary: says in fixed words why a browser check did not run', () => {
   const line = (detail) => buildSummary({ verdict: 'NOT VERIFIED', spec: REAL_SPEC, tier1: [{ ...NOT_RUN_ROW, detail }], tier3: null })
     .find((l) => l.includes('**Not checked:**'));
   assert.ok(line('did not run: browser launch failed — ZZSECRET').includes('(the browser did not start)'));
   assert.ok(!line('did not run: browser launch failed — ZZSECRET').includes('ZZSECRET'));
   assert.ok(line('did not run: Playwright not installed — run x').includes('(no browser is installed)'));
-  assert.ok(line('did not run: ZZOTHER').includes('(it did not run)'));
+  assert.ok(line('did not run: ZZOTHER').includes('(the reason is in the checks list below)'));
 });
 test('summary: "ran none of this code" is never said about a run whose checks failed', () => {
   const s = buildSummary({ verdict: 'NOT VERIFIED', spec: REAL_SPEC, tier1: [{ name: 'test', tier: 1, hard: true, status: 'fail', detail: 'exit 1' }], tier3: null }).join('\n');

@@ -255,6 +255,27 @@ function interpretFlow(flow, obs, opts = DEFAULT_FLOWS_OPTS) {
   return { ...base, status: 'pass', detail: `${flow.name} — ${total} step(s) passed`, output: '' };
 }
 
+/**
+ * The FELIX_FLOW_* values out of an environment, and nothing else. Pure.
+ *
+ * The sandbox env is an allowlist that drops these, so without this every `valueEnv` flow failed
+ * with "is not set" in a real run.
+ */
+function pickFlowEnv(source = {}) {
+  return Object.fromEntries(Object.entries(source).filter(([k, v]) => k.startsWith(ENV_PREFIX) && v !== undefined));
+}
+
+/**
+ * Blank out stored flow values in a result. The page under test can put what was typed into an
+ * error message, and `detail` is printed in a public comment. Pure.
+ */
+function redactFlowValues(result, env = {}) {
+  const values = Object.values(pickFlowEnv(env)).map(String).filter((v) => v.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  const scrub = (s) => values.reduce((out, v) => out.split(v).join('***'), String(s == null ? '' : s));
+  return { ...result, detail: scrub(result.detail), output: scrub(result.output) };
+}
+
 /** Resolve a fill/select value, honoring the FELIX_FLOW_ fence. Pure. */
 function resolveValue(step, env = {}) {
   if (step.valueEnv) {
@@ -398,7 +419,7 @@ async function runFlows({ browser, skipReason, flows, opts = DEFAULT_FLOWS_OPTS,
   const results = [];
   for (const flow of flows) {
     if (flow.invalid) { results.push(interpretFlow(flow, { launched: true }, opts)); continue; }
-    results.push(interpretFlow(flow, await runOneFlow(browser, flow, opts, env), opts));
+    results.push(redactFlowValues(interpretFlow(flow, await runOneFlow(browser, flow, opts, env), opts), env));
   }
   return results;
 }
@@ -406,5 +427,5 @@ async function runFlows({ browser, skipReason, flows, opts = DEFAULT_FLOWS_OPTS,
 module.exports = {
   DEFAULT_FLOWS_OPTS, ENV_PREFIX, VERB_NAMES,
   resolveFlowOpts, normalizeStep, validateFlow, buildFlows, describeStep, interpretFlow,
-  resolveValue, runFlows,
+  resolveValue, runFlows, pickFlowEnv, redactFlowValues,
 };

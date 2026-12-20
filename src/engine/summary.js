@@ -82,7 +82,7 @@ const KINDS = {
 };
 
 // The only skip reasons we echo, matched against the WHOLE detail string. Anything else, such as
-// a launch error that quotes the machine, collapses to "it did not run".
+// a launch error that quotes the machine, points the reader at the checks list.
 const FIXED_SKIP_REASONS = new Map([
   ['did not run: drive.startCommand is not set', 'no start command is set'],
   ['did not run: the app did not start', 'the app did not start'],
@@ -100,7 +100,7 @@ function skipReason(detail) {
   const d = String(detail || '');
   if (FIXED_SKIP_REASONS.has(d)) return FIXED_SKIP_REASONS.get(d);
   const hit = SKIP_REASON_PREFIXES.find(([p]) => d.startsWith(p));
-  return hit ? hit[1] : 'it did not run';
+  return hit ? hit[1] : 'the reason is in the checks list below';
 }
 
 const SOFT_NOTE = ' (advisory, does not change the verdict)';
@@ -190,6 +190,7 @@ function opinionLine(tier3) {
 
 // Why the judge did not run, by cause. Fixed text only.
 const JUDGE_ABSENT = {
+  __proto__: null,
   fork: 'the AI judge does not run on pull requests from forks',
   judge_unconfigured: 'no AI judge key is set up',
   judge_error: 'the AI judge hit an error',
@@ -207,6 +208,7 @@ function hasRealSpec(spec) {
 }
 
 const SKIPPED_NOTE = {
+  __proto__: null,
   draft: 'everything. This pull request is a draft.',
   non_behavioral: 'everything. Only files that do not affect behavior changed.',
 };
@@ -229,7 +231,9 @@ function checkTitle(verdict, tier1) {
 function buildSummary({ verdict, cause, spec, tier1, tier3 } = {}) {
   const L = ['**In plain English**', ''];
 
-  if (verdict === 'SKIPPED') {
+  // Pre-flight runs the checks even on a docs-only change, so "ran none" holds only with no rows.
+  const rows = Array.isArray(tier1) ? tier1 : [];
+  if (verdict === 'SKIPPED' && !rows.length) {
     L.push('- ✅ **Proven by running:** nothing. Felix ran none of this code.');
     L.push("- 🧠 **Only an AI's opinion:** nothing.");
     L.push(`- ⚠️ **Not checked:** ${SKIPPED_NOTE[cause] || 'everything. Felix skipped this pull request.'}`);
@@ -238,14 +242,13 @@ function buildSummary({ verdict, cause, spec, tier1, tier3 } = {}) {
 
   const t = tier1Lines(tier1);
   const opinion = opinionLine(tier3);
-  const rows = Array.isArray(tier1) ? tier1 : [];
 
   const notChecked = [...t.skipped];
   if (!opinion) {
     if (hasRealSpec(spec)) {
       const n = Number(spec.total);
       const what = n > 0 ? `the ${n} acceptance ${plural(n, 'criterion', 'criteria')}` : 'the acceptance criteria';
-      notChecked.push(`${what} (${JUDGE_ABSENT[cause] || 'the AI judge did not run'})`);
+      notChecked.push(`${what} (${JUDGE_ABSENT[cause] || 'there is no AI judge result'})`);
     } else {
       notChecked.push('whether the change does what it should: no acceptance criteria were written');
     }
@@ -258,7 +261,7 @@ function buildSummary({ verdict, cause, spec, tier1, tier3 } = {}) {
   // failed did run the code, and the Problems line says what happened.
   const nothing = rows.length ? 'nothing.' : 'nothing. Felix ran none of this code.';
   L.push(`- ✅ **Proven by running:** ${t.proven.length ? `${t.proven.join('; ')}.` : nothing}`);
-  L.push(`- 🧠 **Only an AI's opinion:** ${opinion || (tier3 ? 'nothing.' : 'nothing. The AI judge did not run.')}`);
+  L.push(`- 🧠 **Only an AI's opinion:** ${opinion || (tier3 ? 'nothing.' : 'nothing. There is no AI judge result.')}`);
   if (t.problems.length) L.push(`- ❌ **Problems found:** ${t.problems.join('; ')}.`);
   L.push(`- ⚠️ **Not checked:** ${notChecked.length ? `${notChecked.join('; ')}.` : 'nothing.'}`);
   return L;
