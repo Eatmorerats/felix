@@ -13,7 +13,7 @@ const path = require('path');
 const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
 const { wrapCommand, resolveIsolation } = require('./isolation');
-const { buildDrivePlan, driveApp } = require('./drive');
+const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
 const { runDepsCheck } = require('./deps');
 const { logger } = require('./util/logger');
@@ -257,7 +257,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
     for (const name of ['build/smoke', 'test']) {
       results.push({ name, tier: 1, status: 'skip', hard: name === 'test', detail: 'install failed', output: '' });
     }
-    return { results, installFailed: true };
+    // Configured page loads and flows never got their turn: say so with a row each, so the
+    // verdict cannot read their absence as "nothing was asked for".
+    return { results: completeDriveRows(config, results), installFailed: true };
   }
 
   if (c.preTest && c.preTest.trim()) {
@@ -337,7 +339,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
 
   // (Secrets ran FIRST — see the top of this function for why.)
 
-  return { results, installFailed: false };
+  // A configured page load or flow with no row (no start command, the app would not boot) gets a
+  // required "did not run" row here, since driveApp is never reached when drivePlan is null.
+  return { results: completeDriveRows(config, results), installFailed: false };
 }
 
 module.exports = {

@@ -863,7 +863,7 @@ async function runPreflight(opts = {}) {
     durationMs: Date.now() - started,
   };
   const body = render({
-    verdict: verdictObj.verdict, spec, tier1, tier3,
+    verdict: verdictObj.verdict, cause: verdictObj.cause, spec, tier1, tier3,
     required_to_pass: verdictObj.required_to_pass, meta,
     note: verdictObj.verdict === 'SKIPPED' ? verdictObj.reason : undefined,
   });

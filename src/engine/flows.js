@@ -198,7 +198,8 @@ function buildFlows(driveResolved = {}) {
  * Grade one flow's outcome into a Tier-1-style check. Pure.
  *
  * Hard fail: a bad step, an uncaught page error, a failed assertion, a blown budget.
- * Soft skip: the browser never launched — a missing dev tool must not flip a verdict.
+ * Did not run: the browser never launched. That is a `skip` row marked `required`, and the
+ * verdict will not be VERIFIED while a configured flow never ran (see verdict.js).
  *
  * @param {object} flow  flow plan from validateFlow
  * @param {{launched:boolean, launchError?:string, failedStep?:number, error?:string,
@@ -206,7 +207,7 @@ function buildFlows(driveResolved = {}) {
  * @param {object} opts  resolved flow options
  */
 function interpretFlow(flow, obs, opts = DEFAULT_FLOWS_OPTS) {
-  const base = { name: `flow: ${flow.name}`, tier: 1, hard: true };
+  const base = { name: `flow: ${flow.name}`, tier: 1, hard: true, kind: 'flow', required: true };
 
   // A flow that couldn't even be parsed is the PR's fault → hard fail (guard #5).
   if (flow.invalid) {
@@ -215,8 +216,8 @@ function interpretFlow(flow, obs, opts = DEFAULT_FLOWS_OPTS) {
 
   if (!obs || !obs.launched) {
     return {
-      ...base, hard: false, status: 'skip',
-      detail: `flow skipped — ${(obs && obs.launchError) || 'browser unavailable'}`,
+      ...base, status: 'skip',
+      detail: `did not run: ${(obs && obs.launchError) || 'browser unavailable'}`,
       output: '',
     };
   }
@@ -388,8 +389,8 @@ async function runOneFlow(browser, flow, opts, env) {
 async function runFlows({ browser, skipReason, flows, opts = DEFAULT_FLOWS_OPTS, env = {} }) {
   if (!flows || flows.length === 0) return [];
 
-  // No browser → every VALID flow softly skips, but invalid ones still fail loud: a broken
-  // flow definition is a real defect in the PR and shouldn't hide behind missing infra.
+  // No browser → every VALID flow comes back as "did not run", but invalid ones still fail loud:
+  // a broken flow definition is a real defect in the PR and shouldn't hide behind missing infra.
   if (!browser) {
     return flows.map((f) => interpretFlow(f, { launched: false, launchError: skipReason || 'browser unavailable' }, opts));
   }

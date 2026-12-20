@@ -49,7 +49,7 @@
     "probeTimeoutMs": 10000,
     "expectStatusBelow": 400,
     "pageLoad": {
-      "$comment": "Headless render check — catches the '200 but blank screen' class the HTTP probe can't. Needs Playwright in felix/ (`npm i -D playwright && npx playwright install chromium`); if it's absent this SKIPS softly and never flips a verdict. failOnPageError gates on uncaught exceptions (the usual blank-screen cause). Console errors are captured + reported but only gate when failOnConsoleError=true (they're noisy). minBodyChars is the blank-screen floor: fail if <body> renders fewer trimmed chars (set 0 to disable for canvas/image-only apps). requireSelector is an optional stronger assertion (e.g. '#root .app').",
+      "$comment": "Headless render check — catches the '200 but blank screen' class the HTTP probe can't. The Action installs the browser for you when this is on; elsewhere run `npm run browser:install`. If no browser is available the check is reported as NOT RUN and the verdict cannot be VERIFIED (cause configured_check_not_run), so turning it on means it has to run. failOnPageError gates on uncaught exceptions (the usual blank-screen cause). Console errors are captured + reported but only gate when failOnConsoleError=true (they're noisy). minBodyChars is the blank-screen floor: fail if <body> renders fewer trimmed chars (set 0 to disable for canvas/image-only apps). requireSelector is an optional stronger assertion (e.g. '#root .app').",
       "enabled": false,
       "waitUntil": "load",
       "settleMs": 400,

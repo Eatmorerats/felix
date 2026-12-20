@@ -110,6 +110,13 @@
  * moved must not be reported as an ordinary unmet criterion just because a test also broke.
  * The recorded cause is what the next run reads; letting it be masked would make the freeze
  * unreliable exactly when someone is actively working around it.
+ *
+ * `configured_check_not_run` is NOT VERIFIED too, and is also absent from INSUFFICIENT_CAUSES and
+ * from preflight's RETRYABLE_CAUSES. The repo turned on a page load or a flow, and it produced no
+ * pass or fail (no browser, the app never started, no start command). Two reasons it must be
+ * `failure` and not INSUFFICIENT: `neutral` counts as passing on a Required check, and a PR's own
+ * install script can delete the browser, so INSUFFICIENT would be a bypass lane. And a loop must
+ * not retry it, because the fix is on the machine (install Playwright), not in the code.
  */
 
 const VERDICTS = {
@@ -136,6 +143,7 @@ const CAUSES = {
   JUDGE_ERROR: 'judge_error',
   JUDGE_UNCONFIGURED: 'judge_unconfigured',
   JUDGE_UNAVAILABLE_UNKNOWN: 'judge_unavailable_unknown',
+  CONFIGURED_CHECK_NOT_RUN: 'configured_check_not_run',
   ALL_CLEAR: 'all_clear',
 };
 
@@ -148,6 +156,14 @@ const INSUFFICIENT_CAUSES = Object.freeze([
   CAUSES.JUDGE_UNCONFIGURED,
   CAUSES.JUDGE_UNAVAILABLE_UNKNOWN,
 ]);
+
+/**
+ * Required checks (configured page loads and flows) that ended with no pass or fail. "Neither
+ * pass nor fail" rather than "is skip", so a status nobody anticipated fails closed. Pure.
+ */
+function notRunChecks(tier1) {
+  return (tier1 || []).filter((c) => c.required && c.status !== 'pass' && c.status !== 'fail');
+}
 
 function compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger, specDrift, attempts }) {
   const required = [];
@@ -163,6 +179,8 @@ function compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigg
   }
 
   const hardFails = (tier1 || []).filter((c) => c.hard && c.status === 'fail');
+  const notRun = notRunChecks(tier1);
+  const notRunLines = notRun.map((c) => `${c.name} must run, but ${c.detail}.`);
 
   // 2. Couldn't actually exercise the code, or no spec to verify against.
   if (installFailed) {
@@ -270,7 +288,19 @@ function compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigg
   }
 
   if (hardFails.length || judgedUnmet.length) {
+    required.push(...notRunLines);
     return { verdict: VERDICTS.NOT_VERIFIED, cause: CAUSES.CRITERIA_UNMET, required_to_pass: required, reason: 'hard check failed or criteria unmet' };
+  }
+
+  // 3c. Everything that ran passed, but a configured browser check never ran. Before the judge
+  // branch on purpose: with no judge key the verdict would otherwise be `neutral`, which passes.
+  if (notRun.length) {
+    return {
+      verdict: VERDICTS.NOT_VERIFIED,
+      cause: CAUSES.CONFIGURED_CHECK_NOT_RUN,
+      required_to_pass: notRunLines,
+      reason: 'configured checks did not run',
+    };
   }
 
   // 4. Hard checks pass, but the judge couldn't run → can't confirm behavior.
@@ -334,4 +364,4 @@ function conclusionFor(verdict) {
   return CHECK_CONCLUSION[verdict] || 'neutral';
 }
 
-module.exports = { compose, VERDICTS, CAUSES, INSUFFICIENT_CAUSES, conclusionFor };
+module.exports = { compose, notRunChecks, VERDICTS, CAUSES, INSUFFICIENT_CAUSES, conclusionFor };

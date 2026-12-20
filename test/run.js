@@ -1729,10 +1729,12 @@ test('interpretPageLoad: a navigation failure is a HARD fail', () => {
   assert.strictEqual(r.status, 'fail');
   assert.match(r.detail, /did not load/);
 });
-test('interpretPageLoad: browser unavailable is a SOFT skip, never a hard fail (missing dev tool ≠ NOT VERIFIED)', () => {
+test('interpretPageLoad: browser unavailable is a required skip that "did not run" (a configured check must not pass by silence)', () => {
   const r = interpretPageLoad(PL_ROUTE, { launched: false, launchError: 'Playwright not installed' }, defaultPL);
   assert.strictEqual(r.status, 'skip');
-  assert.strictEqual(r.hard, false);
+  assert.strictEqual(r.hard, true);
+  assert.strictEqual(r.required, true);
+  assert.match(r.detail, /^did not run/);
   assert.match(r.detail, /Playwright not installed/);
 });
 test('interpretPageLoad: minBodyChars=0 disables the blank-screen floor (canvas/image apps)', () => {
@@ -1834,10 +1836,13 @@ test('interpretFlow: a malformed flow is a HARD fail, never a silent skip', () =
   assert.strictEqual(r.hard, true);
   assert.match(r.detail, /invalid flow/);
 });
-test('interpretFlow: browser unavailable is a SOFT skip (missing dev tool ≠ NOT VERIFIED)', () => {
+test('interpretFlow: browser unavailable is a required skip that "did not run" (a configured check must not pass by silence)', () => {
   const r = interpretFlow(OK_FLOW, { launched: false, launchError: 'Playwright not installed' }, defaultFO);
   assert.strictEqual(r.status, 'skip');
-  assert.strictEqual(r.hard, false);
+  assert.strictEqual(r.hard, true);
+  assert.strictEqual(r.required, true);
+  assert.match(r.detail, /^did not run/);
+  assert.match(r.detail, /Playwright not installed/);
 });
 test('interpretFlow: a failed step names which step broke and redacts the typed value', () => {
   const r = interpretFlow(OK_FLOW, { launched: true, failedStep: 0, error: 'selector not found', completed: 0, pageErrors: [] }, defaultFO);
@@ -1875,12 +1880,13 @@ test('interpretFlow: page errors are ungated when failOnPageError is off', () =>
   assert.strictEqual(r.status, 'pass');
 });
 
-atest('runFlows without a browser: valid flows SKIP softly but malformed ones still fail loud', async () => {
+atest('runFlows without a browser: valid flows come back as required "did not run" rows but malformed ones still fail loud', async () => {
   const flows = [OK_FLOW, validateFlow({ name: 'typo', steps: [{ clickk: '#a' }] }, 1, FLOW_ORIGIN)];
   const rs = await runFlows({ browser: null, skipReason: 'Playwright not installed', flows, opts: defaultFO, env: {} });
   assert.strictEqual(rs.length, 2);
   assert.strictEqual(rs[0].status, 'skip');
-  assert.strictEqual(rs[0].hard, false);
+  assert.strictEqual(rs[0].hard, true);
+  assert.strictEqual(rs[0].required, true);
   assert.strictEqual(rs[1].status, 'fail');   // a broken definition is the PR's bug, not infra's
   assert.strictEqual(rs[1].hard, true);
 });
@@ -3185,7 +3191,7 @@ test('a missing Playwright stays a soft null while armed — never a throw', () 
   preloadOptional();
   armModuleLock();
   try {
-    // A missing dev tool must never flip a verdict, so loadChromium degrades to null.
+    // loadChromium must not throw when Playwright is missing; it degrades to null and the check reports "did not run".
     assert.doesNotThrow(() => loadChromium());
   } finally {
     disarmModuleLock();
@@ -4647,6 +4653,605 @@ atest('POLICY DRIFT names the keys that actually differ', async () => {
   assert.match(warnings[0], /POLICY DRIFT/);
   assert.match(warnings[0], /skipGlobs/);
   assert.ok(!/workdir/.test(warnings[0]), 'only the differing keys, or the warning is noise');
+});
+
+// ─── Browser checks that really run, and the plain-English report card ────────────────────────
+// A configured page load or flow that never ran must not read as "nothing was asked for". These
+// pin the rule from the row (drive.js), through the verdict table (verdict.js), to the comment.
+
+console.log('configured checks must run (drive rows, verdict, headline)');
+
+const { completeDriveRows, wantsBrowser, launchBrowser } = require('../src/engine/drive');
+const { notRunChecks } = require('../src/engine/verdict');
+const { buildSummary, notRunHeadline, checkTitle } = require('../src/engine/summary');
+const { resolveBrowserNeed } = require('../src/engine/browser-need');
+
+const DRIVE_CFG = (extra = {}) => ({
+  drive: {
+    enabled: true, startCommand: 'npm start', routes: ['/', '/login'],
+    pageLoad: { enabled: true },
+    flows: [{ name: 'login works', path: '/login', steps: [{ click: '#go' }] }],
+    ...extra,
+  },
+});
+const ROUTE_ROWS = [
+  { name: 'drive /', tier: 1, hard: true, kind: 'route', status: 'pass', detail: 'HTTP 200', output: '' },
+  { name: 'drive /login', tier: 1, hard: true, kind: 'route', status: 'pass', detail: 'HTTP 200', output: '' },
+];
+const byName = (rows, name) => rows.filter((r) => r.name === name);
+
+test('completeDriveRows: a browser that never launched leaves every page and flow as a required "did not run"', () => {
+  const rows = completeDriveRows(DRIVE_CFG(), ROUTE_ROWS);
+  assert.strictEqual(rows.length, ROUTE_ROWS.length + 3);
+  for (const name of ['page /', 'page /login', 'flow: login works']) {
+    const r = byName(rows, name)[0];
+    assert.ok(r, `${name} must get a row`);
+    assert.strictEqual(r.status, 'skip');
+    assert.strictEqual(r.required, true);
+    assert.strictEqual(r.hard, true);
+    assert.match(r.detail, /^did not run/);
+  }
+  assert.deepStrictEqual(notRunChecks(rows).length, 3);
+});
+test('completeDriveRows: rows the drive step already produced are not duplicated', () => {
+  const pl = ['/', '/login'].map((p) => interpretPageLoad({ path: p, url: `http://x${p}` }, { launched: false, launchError: 'Playwright not installed' }));
+  const fl = interpretFlow(validateFlow(DRIVE_CFG().drive.flows[0], 0, FLOW_ORIGIN), { launched: false, launchError: 'Playwright not installed' });
+  const rows = completeDriveRows(DRIVE_CFG(), [...ROUTE_ROWS, ...pl, fl]);
+  assert.strictEqual(rows.length, ROUTE_ROWS.length + 3, 'no synthesized duplicates');
+  assert.ok(rows.every((r) => !('kind' in r) || ['route', 'page', 'flow'].includes(r.kind)));
+});
+test('completeDriveRows: the reason is chosen from what is known', () => {
+  const reasonFor = (cfg, rows) => completeDriveRows(cfg, rows).find((r) => r.name === 'page /').detail;
+  assert.strictEqual(reasonFor(DRIVE_CFG(), []), 'did not run: no result was recorded');
+  assert.strictEqual(reasonFor(DRIVE_CFG({ startCommand: '' }), []), 'did not run: drive.startCommand is not set');
+  assert.strictEqual(reasonFor(DRIVE_CFG({ startCommand: '   ' }), []), 'did not run: drive.startCommand is not set');
+  assert.strictEqual(reasonFor(DRIVE_CFG(), [{ name: 'drive boot', kind: 'boot', status: 'fail', hard: true }]), 'did not run: the app did not start');
+  assert.strictEqual(reasonFor(DRIVE_CFG(), [{ name: 'install', status: 'fail', hard: true }]), 'did not run: install failed');
+});
+test('completeDriveRows: two flows with the same name each need their own row', () => {
+  const cfg = DRIVE_CFG({
+    pageLoad: { enabled: false },
+    flows: [{ name: 'dup', steps: [{ click: '#a' }] }, { name: 'dup', steps: [{ click: '#b' }] }],
+  });
+  const one = [{ name: 'flow: dup', kind: 'flow', required: true, status: 'pass', hard: true }];
+  const rows = completeDriveRows(cfg, one);
+  assert.strictEqual(byName(rows, 'flow: dup').length, 2, 'one pass must not cover both flows');
+  assert.strictEqual(byName(rows, 'flow: dup')[1].status, 'skip');
+  assert.strictEqual(completeDriveRows(cfg, []).length, 2);
+});
+test('completeDriveRows: page rows are only expected when pageLoad is on', () => {
+  const rows = completeDriveRows(DRIVE_CFG({ pageLoad: { enabled: false } }), ROUTE_ROWS);
+  assert.strictEqual(byName(rows, 'page /').length, 0);
+  assert.strictEqual(byName(rows, 'flow: login works').length, 1);
+});
+test('completeDriveRows: with drive off or unset the results come back untouched', () => {
+  const res = [{ name: 'test', status: 'pass', hard: true }];
+  assert.strictEqual(completeDriveRows({ drive: { enabled: false, pageLoad: { enabled: true } } }, res), res);
+  assert.strictEqual(completeDriveRows({}, res), res);
+  assert.strictEqual(completeDriveRows(undefined, res), res);
+  assert.deepStrictEqual(completeDriveRows({}, undefined), []);
+});
+test('completeDriveRows: routes-only drive adds nothing', () => {
+  const cfg = { drive: { enabled: true, startCommand: 'npm start', routes: ['/'] } };
+  const res = [{ name: 'drive /', kind: 'route', status: 'pass', hard: true }];
+  assert.strictEqual(completeDriveRows(cfg, res), res);
+});
+test('every drive row carries its kind, and only page and flow rows are required', () => {
+  const route = interpretProbe({ path: '/', url: 'http://x/' }, { status: 200 });
+  assert.strictEqual(route.kind, 'route');
+  assert.ok(!('required' in route));
+  const pass = interpretPageLoad({ path: '/', url: 'http://x/' }, { launched: true, navigated: true, bodyChars: 5, consoleErrors: [], pageErrors: [] }, defaultPL);
+  const fail = interpretPageLoad({ path: '/', url: 'http://x/' }, { launched: true, navigated: false, navError: 'x' }, defaultPL);
+  assert.deepStrictEqual([pass.kind, pass.required, fail.kind, fail.required], ['page', true, 'page', true]);
+  const flow = interpretFlow(OK_FLOW, { launched: true, completed: 3, pageErrors: [] }, defaultFO);
+  assert.deepStrictEqual([flow.kind, flow.required], ['flow', true]);
+  const bad = interpretFlow(validateFlow({ name: 'typo', steps: [{ clickk: '#a' }] }, 0, FLOW_ORIGIN), { launched: true }, defaultFO);
+  assert.deepStrictEqual([bad.kind, bad.required, bad.status], ['flow', true, 'fail']);
+});
+test('wantsBrowser: asks what was configured, and does not look at startCommand', () => {
+  assert.strictEqual(wantsBrowser({}), false);
+  assert.strictEqual(wantsBrowser({ drive: { enabled: true } }), false);
+  assert.strictEqual(wantsBrowser({ drive: { enabled: true, routes: ['/a'] } }), false);
+  assert.strictEqual(wantsBrowser({ drive: { enabled: true, pageLoad: { enabled: true } } }), true);
+  assert.strictEqual(wantsBrowser({ drive: { enabled: true, flows: [{ name: 'x', steps: [] }] } }), true);
+  assert.strictEqual(wantsBrowser({ drive: { enabled: false, flows: [{ name: 'x' }], pageLoad: { enabled: true } } }), false);
+  assert.strictEqual(wantsBrowser({ drive: { enabled: true, startCommand: '', pageLoad: { enabled: true } } }), true);
+});
+
+atest('runTier1 end to end: drive on, page load on, NO startCommand → required "did not run" rows appear', async () => {
+  const d = tier1Repo({ 'a.js': 'const x = 1;\n' });
+  const files = [{ filename: 'a.js', status: 'modified' }];
+  const { results, installFailed } = await runTier1({
+    cwd: d, repoRoot: d, env: process.env, files, filesAll: files,
+    repoPath: d, baseSha: 'HEAD', headSha: 'HEAD',
+    config: {
+      commands: { ...NO_CMDS, install: 'node -v', test: 'node -v' }, timeouts: {}, smoke: {}, secrets: {},
+      drive: { enabled: true, routes: ['/'], pageLoad: { enabled: true }, flows: [{ name: 'f', steps: [{ click: '#a' }] }] },
+    },
+  });
+  assert.strictEqual(installFailed, false);
+  const page = rowsNamed(results, 'page /')[0];
+  const flow = rowsNamed(results, 'flow: f')[0];
+  for (const r of [page, flow]) {
+    assert.ok(r, 'the configured check must have a row');
+    assert.strictEqual(r.status, 'skip');
+    assert.strictEqual(r.required, true);
+    assert.match(r.detail, /drive\.startCommand is not set/);
+  }
+  const v = compose({
+    triage: { skipped: false }, spec: { hadRealSpec: true, total: 1, size: { overLimit: false } },
+    tier1: results, tier3: { criteria: [{ text: 'a', met: true }] }, installFailed,
+  });
+  assert.strictEqual(v.verdict, 'NOT VERIFIED');
+  assert.strictEqual(v.cause, CAUSES.CONFIGURED_CHECK_NOT_RUN);
+});
+atest('runTier1 end to end: a failed install still reports the configured checks as not run', async () => {
+  const d = tier1Repo({ 'a.js': 'const x = 1;\n' });
+  const files = [{ filename: 'a.js', status: 'modified' }];
+  const { results, installFailed } = await runTier1({
+    cwd: d, repoRoot: d, env: process.env, files, filesAll: files,
+    repoPath: d, baseSha: 'HEAD', headSha: 'HEAD',
+    config: {
+      commands: { ...NO_CMDS, install: 'node -e "process.exit(1)"' }, timeouts: {}, smoke: {}, secrets: {},
+      drive: { enabled: true, startCommand: 'npm start', routes: ['/'], pageLoad: { enabled: true } },
+    },
+  });
+  assert.strictEqual(installFailed, true);
+  const page = rowsNamed(results, 'page /')[0];
+  assert.ok(page && page.required && page.status === 'skip');
+  assert.match(page.detail, /install failed/);
+  // Still INSUFFICIENT / install_failed: the not-run rows do not change that verdict.
+  const v = compose({ triage: { skipped: false }, spec: { hadRealSpec: true, total: 1, size: { overLimit: false } }, tier1: results, installFailed });
+  assert.strictEqual(v.cause, CAUSES.INSTALL_FAILED);
+});
+atest('runTier1 end to end: a repo with no drive config gets no required rows at all', async () => {
+  const d = tier1Repo({ 'a.js': 'const x = 1;\n' });
+  const files = [{ filename: 'a.js', status: 'modified' }];
+  const { results } = await runTier1({
+    cwd: d, repoRoot: d, env: process.env, files, filesAll: files,
+    repoPath: d, baseSha: 'HEAD', headSha: 'HEAD',
+    config: { commands: { ...NO_CMDS, install: 'node -v', test: 'node -v' }, timeouts: {}, smoke: {}, secrets: {} },
+  });
+  assert.strictEqual(results.filter((r) => r.required).length, 0);
+  assert.strictEqual(results.filter((r) => r.kind).length, 0);
+});
+
+// ── the verdict table ──
+const NOT_RUN_ROW = { name: 'page /', tier: 1, hard: true, kind: 'page', required: true, status: 'skip', detail: 'did not run: no result was recorded', output: '' };
+const PASS_ROW = (name) => ({ name, tier: 1, hard: true, status: 'pass', detail: 'ok', output: '' });
+const REAL_SPEC = { hadRealSpec: true, total: 1, size: { overLimit: false }, source: 'PR' };
+const MET = { family: 'openai', model: 'm', criteria: [{ text: 'it works', met: true }] };
+const composeWith = (over) => compose({ triage: { skipped: false }, spec: REAL_SPEC, tier1: [PASS_ROW('install'), PASS_ROW('test'), NOT_RUN_ROW], tier3: MET, ...over });
+
+test('compose: a configured check that did not run, with everything else passing, is NOT VERIFIED with its own cause', () => {
+  const v = composeWith({});
+  assert.strictEqual(v.verdict, VERDICTS.NOT_VERIFIED);
+  assert.strictEqual(v.cause, CAUSES.CONFIGURED_CHECK_NOT_RUN);
+  assert.strictEqual(v.cause, 'configured_check_not_run');
+  assert.strictEqual(v.reason, 'configured checks did not run');
+  assert.strictEqual(v.required_to_pass.length, 1);
+  assert.match(v.required_to_pass[0], /page \//);
+  assert.strictEqual(conclusionFor(v.verdict), 'failure');
+});
+test('compose: with the judge unconfigured it is STILL the new cause, never the passing-by-neutral lane', () => {
+  const v = composeWith({ tier3: null, judgeStatus: { configured: false } });
+  assert.strictEqual(v.verdict, VERDICTS.NOT_VERIFIED);
+  assert.strictEqual(v.cause, CAUSES.CONFIGURED_CHECK_NOT_RUN);
+  for (const js of [{ fork: true }, { error: 'boom' }, {}]) {
+    assert.strictEqual(composeWith({ tier3: null, judgeStatus: js }).cause, CAUSES.CONFIGURED_CHECK_NOT_RUN);
+  }
+});
+test('compose: with a hard fail the cause stays criteria_unmet and BOTH lines are listed', () => {
+  const v = composeWith({ tier1: [PASS_ROW('install'), { ...PASS_ROW('test'), status: 'fail', detail: 'exit 1' }, NOT_RUN_ROW] });
+  assert.strictEqual(v.cause, CAUSES.CRITERIA_UNMET);
+  assert.ok(v.required_to_pass.some((l) => /test must pass/.test(l)));
+  assert.ok(v.required_to_pass.some((l) => /page \//.test(l)));
+  const u = composeWith({ tier3: { ...MET, criteria: [{ text: 'c', met: false }] } });
+  assert.strictEqual(u.cause, CAUSES.CRITERIA_UNMET);
+  assert.ok(u.required_to_pass.some((l) => /Criterion not met/.test(l)) && u.required_to_pass.some((l) => /page \//.test(l)));
+});
+test('compose: install failure, drafts and non-behavioral skips are unchanged by not-run rows', () => {
+  assert.strictEqual(composeWith({ installFailed: true }).cause, CAUSES.INSTALL_FAILED);
+  assert.strictEqual(composeWith({ installFailed: true }).verdict, VERDICTS.INSUFFICIENT);
+  assert.strictEqual(composeWith({ trigger: { draft: true } }).cause, CAUSES.DRAFT);
+  assert.strictEqual(composeWith({ triage: { skipped: true } }).cause, CAUSES.NON_BEHAVIORAL);
+  assert.strictEqual(composeWith({ spec: { hadRealSpec: false, size: { overLimit: false } } }).cause, CAUSES.NO_SPEC);
+});
+test('compose: the new cause is neither an INSUFFICIENT cause nor retryable by a loop', () => {
+  assert.ok(!INSUFFICIENT_CAUSES.includes(CAUSES.CONFIGURED_CHECK_NOT_RUN));
+  assert.ok(!RETRYABLE_CAUSES.includes(CAUSES.CONFIGURED_CHECK_NOT_RUN));
+});
+test('compose: an unknown status on a required row fails closed', () => {
+  for (const status of ['weird', undefined, null, 'SKIP', 'running']) {
+    const v = composeWith({ tier1: [PASS_ROW('install'), { ...NOT_RUN_ROW, status }] });
+    assert.strictEqual(v.cause, CAUSES.CONFIGURED_CHECK_NOT_RUN, `status ${String(status)} must not read as passing`);
+  }
+  assert.strictEqual(composeWith({ tier1: [PASS_ROW('install'), { ...NOT_RUN_ROW, status: 'pass' }] }).verdict, VERDICTS.VERIFIED);
+  assert.deepStrictEqual(notRunChecks(undefined), []);
+});
+test('compose: a repo with no browser checks gets exactly the verdict it got before', () => {
+  const shapes = [
+    [PASS_ROW('install'), PASS_ROW('test')],
+    [PASS_ROW('install'), { ...PASS_ROW('test'), status: 'fail', detail: 'exit 1' }],
+    [PASS_ROW('install'), PASS_ROW('test'), { ...PASS_ROW('lint'), hard: false, status: 'skip' }],
+  ];
+  const routes = (rows) => [...rows, { name: 'drive /', tier: 1, hard: true, status: 'pass', detail: 'HTTP 200', output: '', kind: 'route' }];
+  const oldRoutes = (rows) => [...rows, { name: 'drive /', tier: 1, hard: true, status: 'pass', detail: 'HTTP 200', output: '' }];
+  const routesOnly = { drive: { enabled: true, startCommand: 'npm start', routes: ['/'] } };
+  for (const s of shapes) {
+    for (const tier3 of [MET, null]) {
+      const args = { triage: { skipped: false }, spec: REAL_SPEC, tier3, judgeStatus: { configured: false } };
+      assert.deepStrictEqual(
+        compose({ ...args, tier1: completeDriveRows(routesOnly, routes(s)) }),
+        compose({ ...args, tier1: oldRoutes(s) }),
+        'routes-only drive must not change the verdict');
+      assert.deepStrictEqual(
+        compose({ ...args, tier1: completeDriveRows({}, s) }),
+        compose({ ...args, tier1: s }),
+        'no drive config must not change the verdict');
+    }
+  }
+});
+
+atest('launchBrowser hands the browser a CLEAN env, never process.env', async () => {
+  process.env.FELIX_TEST_BROWSER_SECRET = 'must-not-reach-the-browser';
+  try {
+    let opts = null;
+    const chromium = { launch: async (o) => { opts = o; return { fake: true }; } };
+    const r = await launchBrowser({ chromium });
+    assert.deepStrictEqual(r.browser, { fake: true });
+    assert.ok(opts.env, 'an explicit env must be passed, or Playwright falls back to process.env');
+    assert.ok(!('FELIX_TEST_BROWSER_SECRET' in opts.env));
+    assert.ok(!JSON.stringify(opts.env).includes('must-not-reach-the-browser'));
+    assert.ok(opts.env.PATH, 'the allowlisted PATH is still there');
+    // An env handed in (driveApp passes the sandbox's) is used as given.
+    await launchBrowser({ chromium, env: { ONLY: '1' } });
+    assert.deepStrictEqual(opts.env, { ONLY: '1' });
+  } finally { delete process.env.FELIX_TEST_BROWSER_SECRET; }
+});
+atest('launchBrowser: a failed launch names the install command', async () => {
+  const r = await launchBrowser({ chromium: { launch: async () => { throw new Error('Executable does not exist'); } } });
+  assert.strictEqual(r.browser, null);
+  assert.match(r.skipReason, /npm run browser:install/);
+  if (!loadChromium()) assert.match((await launchBrowser()).skipReason, /npm run browser:install/);
+});
+
+console.log('report card (summary.js) and headline');
+
+const T1_GOOD = [
+  PASS_ROW('install'), PASS_ROW('build/smoke'), PASS_ROW('test'),
+  { name: 'page /', kind: 'page', required: true, hard: true, status: 'pass', detail: 'x', output: '' },
+  { name: 'page /login', kind: 'page', required: true, hard: true, status: 'pass', detail: 'x', output: '' },
+  { name: 'flow: login rejects a bad password', kind: 'flow', required: true, hard: true, status: 'pass', detail: 'x', output: '' },
+];
+const lineOf = (lines, label) => lines.find((l) => l.includes(label)) || '';
+
+test('summary: the sample from the spec, word for word', () => {
+  const lines = buildSummary({
+    verdict: 'VERIFIED', cause: 'all_clear', spec: { hadRealSpec: true, total: 4 }, tier1: T1_GOOD,
+    tier3: { criteria: [{ text: 'a', met: true }, { text: 'b', met: true }, { text: 'c', met: false }, { text: 'd', met: true }] },
+  });
+  assert.strictEqual(lines[0], '**In plain English**');
+  assert.strictEqual(lines[1], '');
+  assert.strictEqual(lineOf(lines, 'Proven'),
+    '- ✅ **Proven by running:** the dependencies installed; the build succeeded; the project\'s own tests passed; 2 pages opened in a real browser (`/`, `/login`); 1 click-through passed (`login rejects a bad password`).');
+  assert.strictEqual(lineOf(lines, 'opinion'),
+    '- 🧠 **Only an AI\'s opinion:** an AI read the code and believes criteria 1, 2 and 4 are met, and that criterion 3 is NOT met. Nothing was run to prove any single criterion.');
+  assert.strictEqual(lineOf(lines, 'Not checked'), '- ⚠️ **Not checked:** nothing.');
+  assert.ok(!lines.some((l) => l.includes('Problems found')), 'no problems line when there are none');
+});
+test('summary: every verdict has the three labelled lines, readable with every emoji removed', () => {
+  for (const verdict of ['VERIFIED', 'NOT VERIFIED', 'INSUFFICIENT EVIDENCE', 'SKIPPED']) {
+    const lines = buildSummary({ verdict, cause: verdict === 'SKIPPED' ? 'draft' : undefined, spec: REAL_SPEC, tier1: [PASS_ROW('install')], tier3: null });
+    const plain = lines.join('\n').replace(/[^\x20-\x7e\n']/g, '');
+    for (const label of ['Proven by running:', "Only an AI's opinion:", 'Not checked:']) {
+      assert.ok(plain.includes(label), `${verdict}: missing "${label}" once emoji are removed`);
+    }
+  }
+});
+test('summary: a criterion only the judge graded is never counted as proven by running', () => {
+  const lines = buildSummary({
+    verdict: 'VERIFIED', spec: REAL_SPEC, tier1: [PASS_ROW('install'), PASS_ROW('test')],
+    tier3: { criteria: [{ text: 'a', met: true }, { text: 'b', met: true }, { text: 'c', met: true }] },
+  });
+  assert.ok(!/criteri/i.test(lineOf(lines, 'Proven')), lineOf(lines, 'Proven'));
+  assert.match(lineOf(lines, 'opinion'), /criteria 1, 2 and 3 are met/);
+  // Only `true` counts as met: every other shape a sloppy completion produces is NOT met.
+  const odd = buildSummary({ verdict: 'NOT VERIFIED', spec: REAL_SPEC, tier1: [], tier3: { criteria: [{ met: 'true' }, { met: 1 }, {}, { met: true }] } });
+  assert.match(lineOf(odd, 'opinion'), /criterion 4 is met, and that criteria 1, 2 and 3 are NOT met/);
+});
+test('summary: not-run checks, failures and the empty cases', () => {
+  const lines = buildSummary({
+    verdict: 'NOT VERIFIED', cause: 'configured_check_not_run', spec: REAL_SPEC,
+    tier1: [PASS_ROW('install'), { ...PASS_ROW('test'), status: 'fail' }, { ...PASS_ROW('lint'), hard: false, status: 'fail' }, NOT_RUN_ROW,
+      { name: 'build/smoke', hard: false, status: 'skip', detail: 'no command configured' }],
+    tier3: null,
+  });
+  assert.match(lineOf(lines, 'Problems found'), /the project's own tests failed; the lint check reported problems \(advisory, does not change the verdict\)\./);
+  const nc = lineOf(lines, 'Not checked');
+  assert.match(nc, /page `\/` was not opened in a browser \(it did not run\)/);
+  assert.match(nc, /no build step is configured/);
+  assert.match(nc, /the 1 acceptance criterion \(the AI judge did not run\)/);
+  assert.match(lineOf(lines, 'opinion'), /nothing\. The AI judge did not run\./);
+  assert.match(lineOf(lines, 'Proven'), /^- ✅ \*\*Proven by running:\*\* the dependencies installed\.$/);
+  const bare = buildSummary({ verdict: 'INSUFFICIENT EVIDENCE', spec: null, tier1: [], tier3: null });
+  assert.match(lineOf(bare, 'Proven'), /nothing\. Felix ran none of this code\./);
+  assert.match(lineOf(bare, 'Not checked'), /no acceptance criteria were written/);
+  assert.match(lineOf(bare, 'Not checked'), /no page was opened in a browser \(browser checks are not turned on for this project\)/);
+});
+test('summary: the reason the judge did not run is fixed text chosen by cause', () => {
+  const cases = {
+    fork: /fork/, judge_unconfigured: /no AI judge key/, judge_error: /hit an error/, judge_unavailable_unknown: /no result/,
+    spec_changed: /changed after/, attempts_exhausted: /all of its AI judge attempts/, spec_too_large: /too large/,
+    install_failed: /install failed/, something_new: /the AI judge did not run/,
+  };
+  for (const [cause, re] of Object.entries(cases)) {
+    const nc = lineOf(buildSummary({ verdict: 'INSUFFICIENT EVIDENCE', cause, spec: { hadRealSpec: true, total: 3 }, tier1: [], tier3: null }), 'Not checked');
+    assert.match(nc, /the 3 acceptance criteria \(/);
+    assert.match(nc, re, cause);
+  }
+  // Old-style callers that never pass hadRealSpec: a spec with criteria is a real spec.
+  assert.match(lineOf(buildSummary({ verdict: 'VERIFIED', spec: { total: 2 }, tier1: [], tier3: null }), 'Not checked'), /the 2 acceptance criteria/);
+});
+test('summary: SKIPPED says what was skipped, by cause', () => {
+  const s = (cause) => buildSummary({ verdict: 'SKIPPED', cause, spec: null, tier1: [], tier3: null }).join('\n');
+  assert.match(s('draft'), /Not checked:\*\* everything\. This pull request is a draft\./);
+  assert.match(s('non_behavioral'), /everything\. Only files that do not affect behavior changed\./);
+  assert.match(s(undefined), /everything\./);
+  assert.match(s('draft'), /Proven by running:\*\* nothing\. Felix ran none of this code\./);
+});
+test('summary: other checks collapse to a count and testOne files to a count', () => {
+  const lines = buildSummary({
+    verdict: 'VERIFIED', spec: REAL_SPEC, tier3: MET,
+    tier1: [PASS_ROW('install'), PASS_ROW('mystery'), PASS_ROW('another'), { ...PASS_ROW('testOne: a.test.js'), hard: false }, { ...PASS_ROW('testOne: b.test.js'), hard: false }],
+  });
+  const p = lineOf(lines, 'Proven');
+  assert.match(p, /2 other checks passed/);
+  assert.match(p, /2 changed test files re-run and passed/);
+  assert.ok(!p.includes('mystery') && !p.includes('a.test.js'));
+});
+
+test('headline and check-run title say how many configured checks did not run', () => {
+  const two = [NOT_RUN_ROW, { ...NOT_RUN_ROW, name: 'flow: x', kind: 'flow' }, PASS_ROW('test')];
+  assert.strictEqual(notRunHeadline(two), '2 configured checks did not run');
+  assert.strictEqual(notRunHeadline([NOT_RUN_ROW]), '1 configured check did not run');
+  assert.strictEqual(notRunHeadline([PASS_ROW('test')]), '');
+  assert.strictEqual(notRunHeadline(undefined), '');
+  assert.strictEqual(checkTitle('NOT VERIFIED', two), 'Felix: NOT VERIFIED (2 configured checks did not run)');
+  assert.strictEqual(checkTitle('NOT VERIFIED', [PASS_ROW('test')]), 'Felix: NOT VERIFIED');
+  assert.strictEqual(checkTitle('VERIFIED', []), 'Felix: VERIFIED');
+  // First line of the comment: same words, on the heading line itself.
+  const body = render({ verdict: 'NOT VERIFIED', cause: 'configured_check_not_run', spec: REAL_SPEC, tier1: two, tier3: null, required_to_pass: [], meta: {} });
+  assert.strictEqual(body.split('\n')[0], '## Felix — ❌ **NOT VERIFIED** · ⚠️ 2 configured checks did not run');
+  const calm = render({ verdict: 'VERIFIED', spec: REAL_SPEC, tier1: goodTier1, tier3: MET, required_to_pass: [], meta: {} });
+  assert.strictEqual(calm.split('\n')[0], '## Felix — ✅ **VERIFIED**');
+});
+test('finalize publishes the check run through checkTitle', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'engine', 'index.js'), 'utf8');
+  assert.ok(/title:\s*checkTitle\(verdictObj\.verdict, tier1\)/.test(src), 'the title must carry the not-run count');
+  assert.ok(/cause: verdictObj\.cause, spec, tier1, tier3/.test(src), 'render must be given the cause');
+  const pre = fs.readFileSync(path.join(__dirname, '..', 'src', 'engine', 'preflight.js'), 'utf8');
+  assert.ok(/cause: verdictObj\.cause, spec, tier1, tier3/.test(pre), 'pre-flight must pass the cause to render too');
+});
+
+test('render: the summary comes first, above every table, and the old tagline is gone', () => {
+  const spec = { source: 'PR description', total: 2, mappedCount: 1, hadRealSpec: true };
+  const tier3 = { family: 'openai', model: 'm', assessment: 'looks fine', criteria: [{ text: 'a | b', met: true }, { text: 'c', met: false }] };
+  const body = render({ verdict: 'NOT VERIFIED', cause: 'criteria_unmet', spec, tier1: T1_GOOD, tier3, required_to_pass: ['x'], meta: {} });
+  const lines = body.split('\n');
+  assert.match(lines[0], /^## Felix — /);
+  assert.strictEqual(lines[1], '');
+  assert.strictEqual(lines[2], '**In plain English**');
+  const firstTable = lines.findIndex((l) => l.startsWith('|'));
+  const notChecked = lines.findIndex((l) => l.includes('**Not checked:**'));
+  assert.ok(notChecked > 0 && firstTable > notChecked, 'the first table row comes after the summary');
+  assert.ok(!body.includes('Felix built and ran this PR'), 'that line is printed even when install failed');
+  assert.ok(body.includes('| # | Criterion | Met |'));
+  assert.ok(body.includes('| 1 | a \\| b | ✅ yes |'));
+  assert.ok(body.includes('| 2 | c | ❌ no |'));
+  // Undefined cause is tolerated (older callers).
+  assert.doesNotThrow(() => render({ verdict: 'VERIFIED', spec, tier1: [], tier3: null, required_to_pass: [], meta: {} }));
+});
+atest('launchBrowser: a multi-line launch error is reduced to one short line', async () => {
+  const r = await launchBrowser({ chromium: { launch: async () => { throw new Error('first line\nZZINJECT\n' + 'x'.repeat(5000)); } } });
+  assert.match(r.skipReason, /browser launch failed — first line/);
+  assert.ok(!r.skipReason.includes('\n') && !r.skipReason.includes('ZZINJECT'));
+  assert.ok(r.skipReason.length < 400);
+});
+test('summary: says in fixed words why a browser check did not run', () => {
+  const line = (detail) => buildSummary({ verdict: 'NOT VERIFIED', spec: REAL_SPEC, tier1: [{ ...NOT_RUN_ROW, detail }], tier3: null })
+    .find((l) => l.includes('**Not checked:**'));
+  assert.ok(line('did not run: browser launch failed — ZZSECRET').includes('(the browser did not start)'));
+  assert.ok(!line('did not run: browser launch failed — ZZSECRET').includes('ZZSECRET'));
+  assert.ok(line('did not run: Playwright not installed — run x').includes('(no browser is installed)'));
+  assert.ok(line('did not run: ZZOTHER').includes('(it did not run)'));
+});
+test('summary: "ran none of this code" is never said about a run whose checks failed', () => {
+  const s = buildSummary({ verdict: 'NOT VERIFIED', spec: REAL_SPEC, tier1: [{ name: 'test', tier: 1, hard: true, status: 'fail', detail: 'exit 1' }], tier3: null }).join('\n');
+  assert.ok(!s.includes('ran none of this code'));
+  assert.ok(s.includes('**Proven by running:** nothing.'));
+});
+test('render: a note sits under the summary, and a not-run row is labelled DID NOT RUN in the Tier 1 list', () => {
+  const body = render({ verdict: 'SKIPPED', cause: 'draft', spec: null, tier1: [], tier3: null, required_to_pass: [], meta: {}, note: 'PR is a draft' });
+  assert.ok(body.indexOf('> PR is a draft') > body.indexOf('**Not checked:**'));
+  const b2 = render({ verdict: 'NOT VERIFIED', spec: REAL_SPEC, tier1: [NOT_RUN_ROW], tier3: null, required_to_pass: [], meta: {} });
+  assert.ok(b2.includes('- ⚠️ DID NOT RUN page / — did not run: no result was recorded'));
+});
+
+// The summary is the part people read and trust, so nothing the PR author wrote may reach it.
+// Every PR-controlled field below carries a unique sentinel with markdown and a newline in it.
+test('hostile PR: no author-supplied text appears between the heading and the end of the summary', () => {
+  const S = (n) => `ZZSENT${n}ZZ`;
+  const nasty = (n) => `${S(n)} **bold** [link](http://evil.example) <b>x</b> | cell |\n# injected heading\n- [ ] fake item`;
+  const spec = { source: nasty(1), total: 2, mappedCount: 1, hadRealSpec: true, size: { overLimit: false } };
+  const tier3 = {
+    family: 'openai', model: 'm', assessment: nasty(2),
+    criteria: [{ text: nasty(3), met: false, reason: nasty(4) }, { text: nasty(5), met: true, reason: nasty(6) }],
+  };
+  const tier1 = [
+    { name: 'install', tier: 1, hard: true, status: 'pass', detail: nasty(7), output: nasty(8) },
+    { name: `testOne: ${S(9)}.test.js`, tier: 1, hard: false, status: 'fail', detail: nasty(10), output: nasty(11) },
+    { name: 'test', tier: 1, hard: true, status: 'fail', detail: nasty(12), output: nasty(13) },
+    { name: `mystery ${S(14)}`, tier: 1, hard: true, status: 'pass', detail: nasty(15), output: '' },
+    { name: 'constructor', tier: 1, hard: true, status: 'pass', detail: nasty(16), output: '' },
+    { name: '__proto__', tier: 1, hard: true, status: 'skip', detail: nasty(17), output: '' },
+    { name: 'build/smoke', tier: 1, hard: false, status: 'skip', detail: `no command configured ${S(18)}`, output: '' },
+    { name: 'page /', kind: 'page', required: true, tier: 1, hard: true, status: 'skip', detail: `did not run: ${nasty(19)}`, output: '' },
+    { name: `flow: ${S(20)} a\`b|c@d<e>[f]\ng`, kind: 'flow', required: true, tier: 1, hard: true, status: 'pass', detail: nasty(21), output: '' },
+  ];
+  const meta = { prTitle: nasty(22), headSha: 'abcdef1234567', version: '1.0.0' };
+  const body = render({
+    verdict: 'NOT VERIFIED', cause: 'criteria_unmet', spec, tier1, tier3,
+    required_to_pass: [`Criterion not met: "${S(3)}" — ${S(4)}`], meta,
+  });
+  const lines = body.split('\n');
+  const end = lines.findIndex((l) => l.includes('**Not checked:**'));
+  assert.ok(end > 0, 'the summary must exist, or this test proves nothing');
+  const top = lines.slice(0, end + 1).join('\n');
+  const rest = lines.slice(end + 1).join('\n');
+  const seenLater = [];
+  for (let n = 1; n <= 22; n++) {
+    if (n === 20) continue;   // a flow name comes from the base config, so it IS allowed (scrubbed) in the summary
+    assert.ok(!top.includes(S(n)), `sentinel ${n} leaked into the summary`);
+    if (rest.includes(S(n))) seenLater.push(n);
+  }
+  // Positive control: the sentinels really are rendered further down, so an empty pass is impossible.
+  // (The PR title, 22, is not printed anywhere in the body, so it is only ever checked as absent.)
+  for (const n of [1, 2, 3, 4, 5, 7, 9, 10, 12, 14, 18, 19, 21]) {
+    assert.ok(seenLater.includes(n), `sentinel ${n} should appear in the detail sections, or the check above is vacuous`);
+  }
+  assert.ok(!/evil\.example|injected heading|fake item/.test(top), 'markdown from the PR must not reach the summary');
+  // The one name that IS echoed (a flow name, from the base config) is scrubbed and in a code span.
+  const flowLine = lines.slice(0, end + 1).find((l) => l.includes('click-through'));
+  assert.ok(flowLine && flowLine.includes(S(20)) && /`[^`|<>[\]@\n]+`/.test(flowLine), flowLine);
+});
+test('summary: route paths and flow names are scrubbed, capped and put in a code span', () => {
+  const rows = [{ name: `flow: ${'x'.repeat(200)}`, kind: 'flow', required: true, hard: true, status: 'pass' },
+    { name: 'flow: a`b|c<d>e[f]g@h\nnext', kind: 'flow', required: true, hard: true, status: 'pass' }];
+  const p = lineOf(buildSummary({ verdict: 'VERIFIED', spec: REAL_SPEC, tier1: rows, tier3: MET }), 'Proven');
+  const spans = [...p.matchAll(/`([^`]*)`/g)].map((m) => m[1]);
+  assert.strictEqual(spans.length, 2);
+  assert.strictEqual(spans[0].length, 60);
+  assert.ok(!/[`|<>[\]@\n]/.test(spans[1]), spans[1]);
+  // A kind row whose name does not follow Felix's own naming is not trusted as a path or name.
+  const odd = lineOf(buildSummary({ verdict: 'VERIFIED', spec: REAL_SPEC, tier3: MET, tier1: [{ name: 'ZZSENTZZ', kind: 'page', hard: true, status: 'pass' }] }), 'Proven');
+  assert.ok(!odd.includes('ZZSENTZZ') && /1 other check passed/.test(odd), odd);
+});
+
+console.log('Action: browser install (needs-browser, install script, action.yml)');
+
+function fakeGh({ pr = {}, config, present = true, fail } = {}) {
+  return {
+    getPR: async () => { if (fail) throw new Error('GitHub GET /pulls/1 → 500: boom'); return { draft: false, base: { sha: 'b', ref: 'main' }, ...pr }; },
+    listRootContents: async () => (present ? [{ name: 'felix.config.json', type: 'file' }] : []),
+    getRawFile: async () => (typeof config === 'string' ? config : JSON.stringify(config || {})),
+  };
+}
+const need = (opts) => resolveBrowserNeed({ target: 'o/r#1', env: {}, gh: fakeGh(opts) });
+
+atest('resolveBrowserNeed: page loads on, or flows on, at the base branch → needed', async () => {
+  assert.strictEqual((await need({ config: { drive: { enabled: true, startCommand: 's', pageLoad: { enabled: true } } } })).needed, true);
+  assert.strictEqual((await need({ config: { drive: { enabled: true, startCommand: 's', flows: [{ name: 'x', steps: [{ click: '#a' }] }] } } })).needed, true);
+});
+atest('resolveBrowserNeed: neither, drive off, a draft, or no base config → not needed, with a reason', async () => {
+  const cases = [
+    { config: { drive: { enabled: true, startCommand: 's', routes: ['/'] } } },
+    { config: { commands: { test: 'true' } } },
+    { config: { drive: { enabled: false, flows: [{ name: 'x', steps: [{ click: '#a' }] }], pageLoad: { enabled: true } } } },
+    { config: { drive: { enabled: true, pageLoad: { enabled: true } } }, pr: { draft: true } },
+    { config: {}, present: false },
+  ];
+  for (const c of cases) {
+    const r = await need(c);
+    assert.strictEqual(r.needed, false, JSON.stringify(c));
+    assert.ok(r.reason && r.reason.length > 10);
+  }
+});
+atest('resolveBrowserNeed: a PR cannot switch the install on, because only the base is read', async () => {
+  // The fake only exposes ONE config, as the base would. There is no path to the checkout at all.
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'engine', 'browser-need.js'), 'utf8');
+  assert.ok(!/repoPath|process\.cwd|readFileSync|existsSync/.test(src), 'browser-need.js must never look at the local checkout');
+  assert.ok(/baseConfigFetcher/.test(src) && /resolvePolicy/.test(src));
+});
+atest('felix needs-browser: an API failure writes needed=false, warns, and exits 0', async () => {
+  const { spawnSync } = require('child_process');
+  const out = path.join(tmpdir(), 'gh-output');
+  const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'felix.js'), 'needs-browser', 'o/r#1'], {
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GITHUB_TOKEN: 't', FELIX_API_BASE: 'http://127.0.0.1:1', GITHUB_OUTPUT: out },
+    encoding: 'utf8',
+  });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^::warning::/m);
+  assert.strictEqual(fs.readFileSync(out, 'utf8').trim(), 'needed=false');
+  // No target at all is also just a warning.
+  const r2 = spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'felix.js'), 'needs-browser'], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot }, encoding: 'utf8' });
+  assert.strictEqual(r2.status, 0);
+  assert.match(r2.stdout, /::warning::/);
+});
+atest('felix needs-browser: against a stub API, says yes in words and writes needed=true', async () => {
+  const http = require('http');
+  const { execFile } = require('child_process');
+  const cfg = JSON.stringify({ drive: { enabled: true, startCommand: 's', pageLoad: { enabled: true } } });
+  const server = http.createServer((req, res) => {
+    const send = (type, body) => { res.writeHead(200, { 'content-type': type }); res.end(body); };
+    if (/\/contents\/felix\.config\.json/.test(req.url)) return send('text/plain', cfg);
+    if (/\/contents\?ref=/.test(req.url)) return send('application/json', JSON.stringify([{ name: 'felix.config.json', type: 'file' }]));
+    if (/\/pulls\/1$/.test(req.url)) return send('application/json', JSON.stringify({ draft: false, base: { sha: 'basesha', ref: 'main' } }));
+    res.writeHead(404); res.end('{}');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const out = path.join(tmpdir(), 'gh-output');
+    const stdout = await new Promise((resolve, reject) => {
+      execFile(process.execPath, [path.join(__dirname, '..', 'bin', 'felix.js'), 'needs-browser', 'o/r#1'], {
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GITHUB_TOKEN: 't', FELIX_API_BASE: `http://127.0.0.1:${server.address().port}`, GITHUB_OUTPUT: out },
+      }, (e, so) => (e ? reject(e) : resolve(so)));
+    });
+    assert.match(stdout, /Browser needed: yes/);
+    assert.strictEqual(fs.readFileSync(out, 'utf8').trim(), 'needed=true');
+  } finally { await new Promise((r) => server.close(r)); }
+});
+
+test('action.yml: look up, then install, then run Felix; the install step holds no keys', () => {
+  const yml = fs.readFileSync(path.join(__dirname, '..', 'action.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const steps = yml.slice(yml.indexOf('\nruns:')).split('\n    - name: ').slice(1);
+  const find = (title) => steps.findIndex((s) => s.startsWith(title));
+  const iFelix = find('Install Felix');
+  const iLookup = find('Check whether this repo turned on browser checks');
+  const iInstall = find('Install a browser');
+  const iRun = find('Run Felix');
+  assert.ok(iFelix >= 0 && iLookup > iFelix && iInstall > iLookup && iRun > iInstall, 'order: Install Felix < lookup < install browser < Run Felix');
+  const bare = (s) => s.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  const envKeys = (s) => [...bare(s).matchAll(/^ {8}([A-Za-z_]+):/gm)].map((m) => m[1]);
+  const lookup = steps[iLookup];
+  const install = steps[iInstall];
+  assert.match(lookup, /id: browser/);
+  assert.match(lookup, /inputs\.mode != 'spec-sentinel'/);
+  assert.deepStrictEqual(envKeys(lookup), ['GITHUB_TOKEN'], 'the lookup step gets only the token');
+  assert.match(install, /if: inputs\.mode != 'spec-sentinel' && steps\.browser\.outputs\.needed == 'true'/);
+  assert.deepStrictEqual(envKeys(install), ['PLAYWRIGHT_BROWSERS_PATH'], 'the install step gets only where to put the browser');
+  assert.ok(!/github-token|openai|gemini|supabase|secrets|GITHUB_TOKEN|API_KEY|SERVICE_ROLE/i.test(bare(install)), 'no token, key or secret near the install step');
+  assert.match(bare(install), /scripts\/install-browser\.sh/);
+  assert.match(steps[iRun], /PLAYWRIGHT_BROWSERS_PATH: \$\{\{ github\.action_path \}\}\/\.felix-browsers/);
+});
+test('install-browser.sh: pinned, scripts off, keys unset, a failure only warns, and LF endings', () => {
+  const sh = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'install-browser.sh'), 'utf8');
+  assert.ok(!sh.includes('\r'), 'a CRLF bash script dies on a Linux runner');
+  assert.match(sh, /^#!\/usr\/bin\/env bash/);
+  assert.match(sh, /^set -u$/m);
+  assert.match(sh, /PW_VERSION="1\.66\.1"/);
+  assert.match(sh, /playwright-core@\$\{PW_VERSION\}/);
+  assert.match(sh, /--no-save --ignore-scripts --no-audit --no-fund/);
+  assert.match(sh, /unset GITHUB_TOKEN OPENAI_API_KEY GEMINI_API_KEY SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY/);
+  assert.match(sh, /PLAYWRIGHT_BROWSERS_PATH:-\$PWD\/\.felix-browsers/);
+  assert.match(sh, /install --with-deps --only-shell chromium/);
+  assert.match(sh, /install --only-shell chromium/);
+  assert.match(sh, /::warning::/);
+  assert.match(sh, /FELIX_REQUIRE_BROWSER:-\}" = "1" \]; then exit 1; fi\s+exit 0/);
+  const pkg = require('../package.json');
+  assert.strictEqual(pkg.scripts['browser:install'], 'bash scripts/install-browser.sh');
+  assert.ok(!('playwright' in (pkg.dependencies || {})) && !('playwright-core' in (pkg.dependencies || {})), 'no new runtime dependency');
+  assert.ok(/^\.felix-browsers\/\s*$/m.test(fs.readFileSync(path.join(__dirname, '..', '.gitignore'), 'utf8')));
 });
 
 // Run the deferred async tests (judge wire-contract) after the sync suite, then tally.

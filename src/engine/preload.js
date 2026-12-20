@@ -42,8 +42,9 @@ let originalLoad = null;
 
 /**
  * Load the optional/lazy dependencies once, at startup, before any untrusted code
- * has run. Each is independently optional — a missing one must never throw, because
- * a missing dev tool must never flip a verdict.
+ * has run. Each is independently optional — a missing one must never throw here.
+ * What a missing one MEANS differs: no Playwright means configured browser checks did not
+ * run, and verdict.js will not call that VERIFIED. No crap or deps tool is still just a soft skip.
  *
  * @returns {{playwrightChromium: object|null, supabaseCreateClient: Function|null,
  *            escomplex: object|null, c8BinPath: string|null}}
@@ -72,7 +73,8 @@ function preloadOptional() {
   // The CRAP check's two tools. It is opt-in and runs INSIDE the sandbox, i.e. after the
   // untrusted step — so resolving these at call time is precisely the walk the lock exists
   // to forbid. Warmed here instead, on the same terms as the others: independently optional,
-  // never throwing, because a missing dev tool must not flip a verdict.
+  // never throwing. For these two a missing tool stays a soft skip: CRAP is advisory,
+  // so a missing dev tool must not flip a verdict. (Browser checks are different, see above.)
   let escomplex = null;
   try {
     escomplex = require('typhonjs-escomplex');
