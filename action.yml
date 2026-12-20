@@ -76,11 +76,35 @@ runs:
       working-directory: ${{ github.action_path }}
       run: npm ci || npm install
 
+    # Asks one question: does the BASE branch's felix.config.json turn on page loads or flows? Only
+    # the token is passed, and nothing from the pull request is read or run.
+    - name: Check whether this repo turned on browser checks
+      id: browser
+      if: inputs.mode != 'spec-sentinel'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: >-
+        node bin/felix.js needs-browser
+        "${{ github.repository }}#${{ github.event.pull_request.number }}"
+
+    # Runs before any pull request code, and is given no token or key, only where to put the browser.
+    # A failed install does not fail the job: Felix reports the browser checks as not run instead.
+    - name: Install a browser
+      if: inputs.mode != 'spec-sentinel' && steps.browser.outputs.needed == 'true'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        PLAYWRIGHT_BROWSERS_PATH: ${{ github.action_path }}/.felix-browsers
+      run: bash scripts/install-browser.sh
+
     - name: Run Felix
       if: inputs.mode != 'spec-sentinel'
       shell: bash
       working-directory: ${{ github.action_path }}
       env:
+        PLAYWRIGHT_BROWSERS_PATH: ${{ github.action_path }}/.felix-browsers
         GITHUB_TOKEN: ${{ inputs.github-token }}
         OPENAI_API_KEY: ${{ inputs.openai-api-key }}
         GEMINI_API_KEY: ${{ inputs.gemini-api-key }}

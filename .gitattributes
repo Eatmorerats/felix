@@ -3,3 +3,6 @@
 # fixture to CRLF on checkout and turns a clean net RED on Windows.
 test/golden-judge.js text eol=lf
 test/fixtures/judge-golden.json text eol=lf
+
+# A bash script with CRLF endings dies with "\r: command not found" on a Linux runner.
+scripts/install-browser.sh text eol=lf

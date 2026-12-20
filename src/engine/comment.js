@@ -6,6 +6,7 @@
  */
 
 const { version: PKG_VERSION } = require('../../package.json'); // single-source the version fallback
+const { buildSummary, notRunHeadline } = require('./summary');
 
 const BADGE = {
   'VERIFIED': '✅ **VERIFIED**',
@@ -70,30 +71,33 @@ function renderFreeze(freeze) {
   return L;
 }
 
-function render({ verdict, spec, tier1, tier3, required_to_pass, meta, note, freeze }) {
+function render({ verdict, cause, spec, tier1, tier3, required_to_pass, meta, note, freeze }) {
   const L = [];
-  L.push(`## Felix — ${BADGE[verdict] || verdict}`);
+  // The not-run count rides on the heading line itself, so the first thing anyone reads (and the
+  // first line of a notification) says it, even when the badge alone looks calm.
+  const notRun = notRunHeadline(tier1);
+  L.push(`## Felix — ${BADGE[verdict] || verdict}${notRun ? ` · ⚠️ ${notRun}` : ''}`);
   L.push('');
-  L.push(verdict === 'SKIPPED'
-    ? '_Felix skipped behavioral verification for this PR._'
-    : '_Behavioral verification: Felix built and ran this PR, then checked it against the human spec. (Complementary to CodeRabbit, which reviews the diff.)_');
+  // The report card sits above every table and takes nothing from the PR author's text.
+  L.push(...buildSummary({ verdict, cause, spec, tier1, tier3 }));
+  L.push('');
   if (note) {
-    L.push('');
     L.push(`> ${note}`);
+    L.push('');
   }
-  L.push('');
 
   // Spec / criteria.
   if (spec && spec.total) {
     L.push(`**Spec:** ${spec.source || 'n/a'} — ${spec.total} criteria (${spec.mappedCount} mapped to changed files)`);
     if (tier3 && tier3.criteria && tier3.criteria.length) {
       L.push('');
-      L.push('| Criterion | Met |');
-      L.push('| --- | :-: |');
-      for (const c of tier3.criteria) {
+      // Numbered to match "criterion 3" in the summary above.
+      L.push('| # | Criterion | Met |');
+      L.push('| --- | --- | :-: |');
+      tier3.criteria.forEach((c, i) => {
         const text = String(c.text || '').replace(/\|/g, '\\|').slice(0, 140);
-        L.push(`| ${text} | ${c.met ? '✅' : '❌'} |`);
-      }
+        L.push(`| ${i + 1} | ${text} | ${c.met === true ? '✅ yes' : '❌ no'} |`);
+      });
     }
     L.push('');
   } else {
@@ -109,7 +113,11 @@ function render({ verdict, spec, tier1, tier3, required_to_pass, meta, note, fre
     L.push('**Checks (Tier 1):**');
     for (const c of tier1) {
       const hard = c.hard ? '' : ' _(soft)_';
-      L.push(`- ${ICON[c.status] || '•'} ${c.name}${hard} — ${c.detail}`);
+      // A configured check that never ran gets a loud label, not the quiet skip icon.
+      const lead = c.required && c.status !== 'pass' && c.status !== 'fail'
+        ? '⚠️ DID NOT RUN'
+        : (ICON[c.status] || '•');
+      L.push(`- ${lead} ${c.name}${hard} — ${c.detail}`);
     }
     L.push('');
   }

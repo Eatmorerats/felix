@@ -28,6 +28,7 @@ const {
   resolveFreeze, pinnableFingerprint, decideSpecDrift, decideAttempts, refuseOnUnprovenFreeze,
 } = require('./freeze');
 const { render, renderError } = require('./comment');
+const { checkTitle } = require('./summary');
 const { logVerdict, fetchPriorRuns } = require('./log');
 const { preloadOptional, armModuleLock } = require('./preload');
 
@@ -408,7 +409,7 @@ async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, 
   const gateResult = gateDecision({ verdict: verdictObj.verdict, cause: verdictObj.cause, gating: gating || resolveGating({}), labels: labels || [] });
   const note = verdictObj.verdict === 'SKIPPED' ? verdictObj.reason : undefined;
   let body = render({
-    verdict: verdictObj.verdict, spec, tier1, tier3,
+    verdict: verdictObj.verdict, cause: verdictObj.cause, spec, tier1, tier3,
     required_to_pass: verdictObj.required_to_pass, meta, note, freeze: freezeState,
   });
   if (gateResult.blocks) {
@@ -476,7 +477,7 @@ async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, 
         await gh.createCheckRun(owner, repo, {
           headSha: meta.headSha,
           conclusion,
-          title: `Felix: ${verdictObj.verdict}`,
+          title: checkTitle(verdictObj.verdict, tier1),
           summary: body,
         });
       } catch (e) {

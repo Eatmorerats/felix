@@ -1,6 +1,6 @@
 # Felix v1.2 roadmap: less opinion, more proof
 
-_Proposed 2026-12-19. Nothing here is built. The reasoning is in
+_Proposed 2026-12-19. V0 is built (see the README); V1 to V5 are not. The reasoning is in
 [verification-research-2026-12.md](./verification-research-2026-12.md)._
 
 **Goal:** for every acceptance criterion, show whether Felix *ran something* that proves it or whether
@@ -21,6 +21,8 @@ human signs them off before they become a spec Felix grades.
 ---
 
 ## V0: Turn on app driving where it applies
+
+**Built, see README** ("Browser checks that did not run" and "The report card"). The notes below are the original proposal.
 
 `drive` and `flows` are the closest thing Felix has to Lauren Tan's approach, and both are off by
 default. A web app that has not opted in gets install, build, tests and a judge, and never has a page
