@@ -4894,7 +4894,7 @@ test('compose: a repo with no browser checks gets exactly the verdict it got bef
 });
 
 atest('launchBrowser hands the browser a CLEAN env, never process.env', async () => {
-  process.env.FELIX_TEST_BROWSER_SECRET = 'must-not-reach-the-browser';
+  process.env.FELIX_TEST_BROWSER_SECRET = 'fake-must-not-reach-browser';
   try {
     let opts = null;
     const chromium = { launch: async (o) => { opts = o; return { fake: true }; } };
@@ -4902,7 +4902,7 @@ atest('launchBrowser hands the browser a CLEAN env, never process.env', async ()
     assert.deepStrictEqual(r.browser, { fake: true });
     assert.ok(opts.env, 'an explicit env must be passed, or Playwright falls back to process.env');
     assert.ok(!('FELIX_TEST_BROWSER_SECRET' in opts.env));
-    assert.ok(!JSON.stringify(opts.env).includes('must-not-reach-the-browser'));
+    assert.ok(!JSON.stringify(opts.env).includes('fake-must-not-reach-browser'));
     assert.ok(opts.env.PATH, 'the allowlisted PATH is still there');
     // An env handed in (driveApp passes the sandbox's) is used as given.
     await launchBrowser({ chromium, env: { ONLY: '1' } });
