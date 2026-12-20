@@ -738,10 +738,13 @@ fenced on purpose:
 If the base config turns on `drive.pageLoad` or any `drive.flows`, those checks must produce a pass
 or a fail. When one cannot (no browser, the browser would not start, the app did not boot, or
 `drive.startCommand` is not set), Felix writes a required row that says **"did not run"** and the
-reason, and the verdict is `NOT VERIFIED` with the cause `configured_check_not_run`. The first line
-of the comment and the check-run title both say how many ("2 configured checks did not run"). If
-something else also failed, the cause stays `criteria_unmet` and the not-run lines are listed
-along with it.
+reason, and the verdict can never be `VERIFIED`. When everything that ran passed, it is
+`NOT VERIFIED` with the cause `configured_check_not_run`. The first line
+of the comment and the check-run title both say how many ("2 configured checks did not run").
+
+Problems found earlier keep their own cause: `install_failed` and `no_spec` (`INSUFFICIENT
+EVIDENCE`), then `spec_too_large`, `spec_changed` and `attempts_exhausted`, then `criteria_unmet`,
+which lists the not-run checks along with whatever failed.
 
 It is `NOT VERIFIED`, not `INSUFFICIENT EVIDENCE`, on purpose. GitHub counts `neutral` as passing on
 a Required check, and a PR's own install script can delete the browser, so an INSUFFICIENT cause

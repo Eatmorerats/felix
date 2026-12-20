@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Install the browser Felix needs for page loads and click-throughs.
 #
-# Runs in the Action BEFORE any pull request code, with a stripped environment: the unset line
-# below is belt and braces, since the Action only hands this step PLAYWRIGHT_BROWSERS_PATH.
+# Runs in the Action BEFORE any pull request code. It restarts itself with only the variables
+# listed below, because a step inherits everything set at job level: a list of names to REMOVE
+# would miss any key an adopter calls something else.
 # The version is pinned exactly, and --ignore-scripts keeps the package from running anything
 # at install time.
 #
@@ -14,7 +15,18 @@ set -u
 
 cd "$(dirname "$0")/.." || exit 1
 
-unset GITHUB_TOKEN OPENAI_API_KEY GEMINI_API_KEY SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY
+if [ "${1:-}" != "--clean-env" ]; then
+  keep=()
+  # Tool paths, then download settings (proxy, certificates, mirrors), then what Windows needs.
+  for name in \
+    PATH HOME LANG TMPDIR CI PLAYWRIGHT_BROWSERS_PATH FELIX_REQUIRE_BROWSER \
+    HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy NODE_EXTRA_CA_CERTS \
+    NPM_CONFIG_REGISTRY npm_config_registry NPM_CONFIG_CACHE npm_config_cache PLAYWRIGHT_DOWNLOAD_HOST \
+    SYSTEMROOT SystemRoot WINDIR COMSPEC PATHEXT TEMP TMP USERPROFILE APPDATA LOCALAPPDATA; do
+    if [ -n "${!name:-}" ]; then keep+=("$name=${!name}"); fi
+  done
+  exec env -i "${keep[@]}" bash scripts/install-browser.sh --clean-env
+fi
 
 PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$PWD/.felix-browsers}"
 export PLAYWRIGHT_BROWSERS_PATH

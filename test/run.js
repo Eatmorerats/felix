@@ -5084,6 +5084,30 @@ test('flow values: only FELIX_FLOW_* is picked, and a page cannot echo one into 
   assert.strictEqual(r.detail, 'page threw: ***');
   assert.strictEqual(r.output, 'x *** y');
   assert.strictEqual(r.status, 'fail');
+  // Short values are secrets too, and an empty one must not blank the gaps between letters.
+  const pin = { FELIX_FLOW_PIN: '123', FELIX_FLOW_EMPTY: '' };
+  assert.strictEqual(redactFlowValues({ detail: 'bad pin 123', output: '' }, pin).detail, 'bad pin ***');
+});
+test('install-browser.sh: npm sees only allowlisted variables, whatever the job exports', () => {
+  // `bash` on Windows can be WSL, which does not take Windows paths. CI runs this on Linux.
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'felix-ib-'));
+  try {
+    // A stand-in npm that records its environment and fails, so nothing is downloaded.
+    fs.writeFileSync(path.join(dir, 'npm'), '#!/bin/sh\nenv > "$(dirname "$0")/seen.txt"\nexit 1\n', { mode: 0o755 });
+    const r = require('child_process').spawnSync('bash', [path.join(__dirname, '..', 'scripts', 'install-browser.sh')], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${dir}:${process.env.PATH}`, HOME: dir, HTTPS_PROXY: 'http://proxy.test:1',
+        GITHUB_TOKEN: 'zz-leak', OPENAI_API_KEY_PREFLIGHT: 'zz-leak', FELIX_FLOW_PASSWORD: 'zz-leak', ANY_NAME: 'zz-leak',
+      },
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.match(r.stdout, /::warning::/);
+    const seen = fs.readFileSync(path.join(dir, 'seen.txt'), 'utf8');
+    assert.ok(!seen.includes('zz-leak'), seen);
+    assert.ok(seen.includes('HTTPS_PROXY=http://proxy.test:1'), 'download settings must survive');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 test('a locally installed browser is found without setting any variable', () => {
   const { defaultBrowsersPath } = require('../src/engine/preload');
@@ -5276,7 +5300,7 @@ test('action.yml: look up, then install, then run Felix; the install step holds 
   assert.match(bare(install), /scripts\/install-browser\.sh/);
   assert.match(steps[iRun], /PLAYWRIGHT_BROWSERS_PATH: \$\{\{ github\.action_path \}\}\/\.felix-browsers/);
 });
-test('install-browser.sh: pinned, scripts off, keys unset, a failure only warns, and LF endings', () => {
+test('install-browser.sh: pinned, scripts off, clean environment, a failure only warns, and LF endings', () => {
   const sh = fs.readFileSync(path.join(__dirname, '..', 'scripts', 'install-browser.sh'), 'utf8');
   assert.ok(!sh.includes('\r'), 'a CRLF bash script dies on a Linux runner');
   assert.match(sh, /^#!\/usr\/bin\/env bash/);
@@ -5284,7 +5308,7 @@ test('install-browser.sh: pinned, scripts off, keys unset, a failure only warns,
   assert.match(sh, /PW_VERSION="1\.66\.1"/);
   assert.match(sh, /playwright-core@\$\{PW_VERSION\}/);
   assert.match(sh, /--no-save --ignore-scripts --no-audit --no-fund/);
-  assert.match(sh, /unset GITHUB_TOKEN OPENAI_API_KEY GEMINI_API_KEY SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY/);
+  assert.match(sh, /exec env -i "\$\{keep\[@\]\}" bash scripts\/install-browser\.sh --clean-env/);
   assert.match(sh, /PLAYWRIGHT_BROWSERS_PATH:-\$PWD\/\.felix-browsers/);
   assert.match(sh, /install --with-deps --only-shell chromium/);
   assert.match(sh, /install --only-shell chromium/);

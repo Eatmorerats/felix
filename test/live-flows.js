@@ -47,6 +47,10 @@ function hasPlaywright() {
   return false;
 }
 
+// Before hasPlaywright(): Playwright reads its browser folder once, when it first loads, and this is
+// what points it at a browser installed by `npm run browser:install`.
+preloadOptional();
+
 if (!hasPlaywright()) {
   if (process.env.FELIX_REQUIRE_BROWSER === '1') {
     console.error('live-flows: FAILED — Playwright is not installed and FELIX_REQUIRE_BROWSER=1.');
@@ -56,9 +60,8 @@ if (!hasPlaywright()) {
   process.exit(0);
 }
 
-// Same order as a real run: warm everything, then refuse any first-time module load. If the
+// Same order as a real run: everything is warm, so refuse any first-time module load. If the
 // browser needs a module Felix did not preload, it fails here instead of in somebody's CI.
-preloadOptional();
 armModuleLock();
 
 // A tiny app with REAL behavior: the form only says "Welcome back" for the right password.

@@ -267,10 +267,11 @@ function pickFlowEnv(source = {}) {
 
 /**
  * Blank out stored flow values in a result. The page under test can put what was typed into an
- * error message, and `detail` is printed in a public comment. Pure.
+ * error message, and `detail` is printed in a public comment. Every nonempty value is blanked, even
+ * a one-digit PIN that makes the line hard to read: a leak is worse than a smudged report. Pure.
  */
 function redactFlowValues(result, env = {}) {
-  const values = Object.values(pickFlowEnv(env)).map(String).filter((v) => v.length >= 4)
+  const values = Object.values(pickFlowEnv(env)).map(String).filter(Boolean)
     .sort((a, b) => b.length - a.length);
   const scrub = (s) => values.reduce((out, v) => out.split(v).join('***'), String(s == null ? '' : s));
   return { ...result, detail: scrub(result.detail), output: scrub(result.output) };
