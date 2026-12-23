@@ -18,10 +18,11 @@ PR once, leave CI's single shot untouched.
 ## The loop
 
 ```bash
-felix preflight --loop --json
+felix preflight --loop --json --criteria .felix/criteria/<branch>.md
 ```
 
-1. **Write the acceptance criteria first**, into `.felix/preflight-criteria.md`, as a markdown
+1. **Write the acceptance criteria first**, into `.felix/criteria/<branch>.md` (one file per feature,
+   so parallel PRs never conflict on it), as a markdown
    checklist under an `## Acceptance criteria` heading. These are the same criteria that go in the
    PR description. Do not start the loop without them.
 2. Run the command. Read `retryable` from the JSON.
@@ -53,7 +54,7 @@ Everything else is terminal, and two of them are the hard line:
 
 A verifier that grades a spec written by the thing it is grading is decorative. So, during a loop:
 
-- **Never edit `.felix/preflight-criteria.md`.** Attempt 1 pins it; any later change halts the loop
+- **Never edit the criteria file, or point `--criteria` at another one.** Attempt 1 pins it; any later change halts the loop
   with `spec_changed`, including deleting the file. If the criteria genuinely need to change,
   that is a human's call — stop and say so.
 - **Never edit `felix.config.json`** to widen `skipGlobs`, weaken commands, or disable a check.
