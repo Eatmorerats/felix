@@ -37,9 +37,32 @@ honest version is more useful to you than a pitch.
 | Verdict | Meaning |
 | --- | --- |
 | ✅ `VERIFIED` | All hard Tier 1 checks pass **and** every mapped criterion is met. |
-| ❌ `NOT VERIFIED` | A hard check failed, the judge found a criterion unmet, or the acceptance criteria are too large to grade ([see below](#the-acceptance-criteria-are-capped)). |
+| ❌ `NOT VERIFIED` | A hard check failed, the judge found a criterion unmet, the acceptance criteria are too large to grade ([see below](#the-acceptance-criteria-are-capped)), or a page load or click-through the repo turned on never ran ([see below](#browser-checks-that-did-not-run)). |
 | ⚠️ `INSUFFICIENT EVIDENCE` | No spec found, install/build broke, or the judge was unavailable. |
 | ⏭️ `SKIPPED` | Only non-behavioral files changed (docs, lockfiles, images). |
+
+### The report card
+
+The PR comment opens with three labelled lines, above any table, in plain English. They separate
+what Felix **ran and saw work** from what is **only an AI's opinion**, and say what was **not
+checked**. A criterion that only the judge graded is counted under the opinion line and never under
+"proven by running". Every state carries a word as well as an icon, so it reads the same without
+colour.
+
+```
+## Felix — ❌ **NOT VERIFIED** · ⚠️ 1 configured check did not run
+
+**In plain English**
+
+- ✅ **Proven by running:** the dependencies installed; the build succeeded; the project's own tests passed; 1 route answered correctly (`/`).
+- 🧠 **Only an AI's opinion:** an AI read the code and believes criteria 1 and 2 are met, and that criterion 3 is NOT met. Nothing was run to prove any single criterion.
+- ⚠️ **Not checked:** page `/` was not opened in a browser (the browser did not start).
+```
+
+None of that text comes from the pull request. It is a fixed vocabulary plus counts, criterion
+numbers (the criteria table below it is numbered to match), and the route paths and flow names
+from the **base** branch's config, scrubbed and set in code. Criterion text, file names, test
+output and the judge's own words only appear further down, in the detail sections.
 
 ## Pipeline
 
@@ -366,6 +389,7 @@ passes my gate".
 | --- | --- | --- |
 | `spec_changed` | the acceptance criteria moved after Felix graded them | put the criteria back — the hash matches again and grading resumes, no push and no human. Or the maintainer `overrideLabel`. |
 | `attempts_exhausted` | the PR has used all `judge.maxJudgeRuns` (default 10) lifetime judge calls | maintainer `overrideLabel`, or split the remaining work into a new PR with its own budget |
+| `configured_check_not_run` | a page load or click-through the base config turned on ended with no pass or fail (no browser, the app did not start, no start command). Not about the freeze, but it follows the same rule: not exemptable, not retryable. | install the browser (`npm run browser:install`) or fix the start command. Do not turn the check off to get past it. |
 
 The pin is a SHA-256 of the deduped, normalised, **sorted** criteria texts, so reordering bullets
 is free and any add, delete or reword trips it. No algorithm can tell a typo fix from a
@@ -666,8 +690,9 @@ as **hard** Tier 1 checks — an HTTP 404/500 or no-boot fails the verdict. With
 "200 but blank screen" class the HTTP probe can't: a blank `<body>` or an uncaught page error
 is a hard fail. Auto-detect pre-fills a disabled `drive` block with a preview `startCommand`
 for vite/next apps — flip `enabled: true` and list your routes. Default off, so non-web repos
-are unaffected. Playwright is opt-in (a soft skip if it isn't installed — a missing dev tool
-never flips a verdict). See the `drive` block in
+are unaffected. Turning a browser check on means it has to run: if there is no browser, the check
+comes back as "did not run" and the verdict cannot be `VERIFIED` (see
+[below](#browser-checks-that-did-not-run)). See the `drive` block in
 [`felix.config.example.json`](./felix.config.example.json).
 
 ### Interaction flows (opt-in)
@@ -704,8 +729,48 @@ fenced on purpose:
 | `goto` takes a same-origin **path**, absolute URLs rejected | CI can't be turned into a beacon or an SSRF hop |
 | `valueEnv` may only name `FELIX_FLOW_*` vars | A PR can't type `OPENAI_API_KEY` into a page it controls |
 | Typed values are redacted everywhere (`fill #password ***`) | Credentials never reach the PR comment |
+| `FELIX_FLOW_*` values go only to the flow driver, never to the app or the browser's environment | Set them on the workflow job; use throwaway test accounts only, since the page they are typed into is the PR's |
 | A malformed flow is a hard **fail**, not a skip | A smoke test that quietly does nothing is worse than none |
-| Browser missing ⇒ soft **skip** | A missing dev tool must never flip a verdict |
+| Browser missing ⇒ required **"did not run"** row, never `VERIFIED` | A check the repo turned on must not pass by silence (a missing dev tool still never flips CRAP or the dependency check, which are advisory) |
+
+### Browser checks that did not run
+
+If the base config turns on `drive.pageLoad` or any `drive.flows`, those checks must produce a pass
+or a fail. When one cannot (no browser, the browser would not start, the app did not boot, or
+`drive.startCommand` is not set), Felix writes a required row that says **"did not run"** and the
+reason, and the verdict can never be `VERIFIED`. When everything that ran passed, it is
+`NOT VERIFIED` with the cause `configured_check_not_run`. The first line
+of the comment and the check-run title both say how many ("2 configured checks did not run").
+
+Problems found earlier keep their own cause: `install_failed` and `no_spec` (`INSUFFICIENT
+EVIDENCE`), then `spec_too_large`, `spec_changed` and `attempts_exhausted`, then `criteria_unmet`,
+which lists the not-run checks along with whatever failed.
+
+It is `NOT VERIFIED`, not `INSUFFICIENT EVIDENCE`, on purpose. GitHub counts `neutral` as passing on
+a Required check, and a PR's own install script can delete the browser, so an INSUFFICIENT cause
+would be a bypass lane. For the same reason it is not in `insufficientExempt`, and a pre-flight
+loop will not retry it: the fix is on the machine (install Playwright), not in the code. Drafts and
+docs-only PRs are still `SKIPPED`, and a failed install is still `INSUFFICIENT EVIDENCE`
+(`install_failed`).
+
+A browser setting Felix cannot read (`"pageLoad": true`, `"flows"` that is not a list, a misspelled
+key) stops the run with an error and no verdict, because reading it as "off" would hide the check.
+
+**In the GitHub Action,** a step called "Check whether this repo turned on browser checks" reads the
+**base** branch's `felix.config.json` over the API (never the checkout). Only when it asks for page
+loads or flows does "Install a browser" run `scripts/install-browser.sh`, which installs the pinned
+`playwright-core@1.66.1` and a headless Chromium into `.felix-browsers/` inside the Action. That step
+is given no token and no key, and runs before any pull request code. If the download fails, the job
+carries on and the checks are reported as not run, rather than dying with no comment. On your own
+machine: `npm run browser:install`.
+
+The browser itself is started with the same clean environment as the sandbox, never Felix's own, so
+it is not handed Felix's tokens or keys.
+
+**What this does not stop:** the pull request's code runs as the same user as Felix and could tamper
+with the downloaded browser, which could fake a page result just as it could fake its own test
+output. A clean environment does not stop a process with the same user from reading another's
+memory either. Only a separate job or machine closes that.
 
 ### CRAP — complex-and-under-tested changed functions (opt-in)
 
@@ -945,9 +1010,9 @@ environment does not touch that — it needs a workflow change.
 ## Tests
 
 ```bash
-npm test        # 300 offline unit tests + 23 golden judge cases, no network
+npm test        # the offline unit tests + 23 golden judge cases, no network
 npm run test:crap   # end-to-end: real c8 + escomplex prove the CRAP criteria
-npm run test:live   # end-to-end: drives a real browser against a real app (needs Playwright)
+npm run test:live   # end-to-end: drives a real browser against a real app (needs `npm run browser:install`)
 npm run test:jail   # end-to-end: a real npm install inside a real container (needs docker)
 npm run test:hooks  # end-to-end: does `git worktree add` leak the env to a post-checkout hook?
 ```
@@ -965,8 +1030,12 @@ complexity) and doesn't flag, and with the check disabled no coverage runs and n
 real HTTP server with a real form and drives it in a real browser, asserting that a true
 assertion passes **and that a false one actually fails**. A flow engine whose clicks silently
 did nothing would pass every unit test while verifying nothing — the exact failure mode Felix
-exists to catch. It skips cleanly (exit 0) when Playwright isn't installed:
+exists to catch. It also arms the module lock the way a real run does, and records the environment
+of every process it starts to prove none of them was handed a token. It skips cleanly (exit 0)
+when Playwright isn't installed, unless `FELIX_REQUIRE_BROWSER=1`, where a missing browser is a
+failure (the `browser-checks` CI job sets it):
 
 ```bash
-npm i --no-save playwright-core && npx playwright install chromium
+npm run browser:install
+FELIX_REQUIRE_BROWSER=1 npm run test:live
 ```

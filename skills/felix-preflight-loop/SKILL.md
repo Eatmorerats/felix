@@ -51,6 +51,7 @@ Everything else is terminal, and two of them are the hard line:
 | `spec_too_large` | The only way to "pass" is to **trim** the rubric. |
 | `spec_changed` | The rubric **moved** mid-loop. See below. |
 | `judge_error`, `judge_unconfigured` | Retrying re-buys the same failure. |
+| `configured_check_not_run` | A page load or flow the repo turned on could not run. Install Playwright on this machine (`npm run browser:install`). **Do not turn the check off to get past it.** |
 
 A verifier that grades a spec written by the thing it is grading is decorative. So, during a loop:
 

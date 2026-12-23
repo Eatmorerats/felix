@@ -140,3 +140,26 @@ jobs:
       # distinction decides where a future cap has to go, so it gets a regression guard.
       - name: probe — how a PR induces judge_error
         run: node scripts/probe-judge-error-induction.js
+
+  # The unit suite fakes the browser, so it cannot tell whether a page load or flow really runs.
+  # This job installs the pinned Chromium the same way the Action does and drives a real app with
+  # the module lock armed, then checks no browser process was handed Felix's secrets.
+  # FELIX_REQUIRE_BROWSER=1 turns a missing browser into a failure, not a quiet skip.
+  browser-checks:
+    runs-on: ubuntu-latest
+    env:
+      FELIX_REQUIRE_BROWSER: '1'
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.felix-browsers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: install
+        run: npm ci
+      - name: install the browser
+        run: npm run browser:install
+      - name: drive a real app in a real browser
+        run: npm run test:live

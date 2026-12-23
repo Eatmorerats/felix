@@ -53,6 +53,7 @@ Usage:
   felix preflight [--judge] [--criteria <f>] [--base <ref>]     verify your WORKING TREE, no PR
   felix preflight --loop [--max-attempts N] [--reset-loop]      …as one counted attempt in a loop
   felix spec-sentinel <owner/repo#PR> [--post] [--json]         re-check the criteria pin only
+  felix needs-browser <owner/repo#PR>                           does the base config ask for a browser?
   felix outcome <owner/repo#PR> <clean|defect>                  record a post-merge outcome
   felix scan-outcomes --repo <owner/repo> [--limit N]           auto-mark reverted PRs as defects
   felix metrics [--repo <owner/repo>] [--json]                  print calibration metrics
@@ -88,6 +89,34 @@ async function cmdSpecSentinel(args) {
   if (args.json) console.log(JSON.stringify(result, null, 2));
   else console.log(`\n${result.title}\n`);
   process.exit(result.conclusion === 'failure' ? 1 : 0);
+}
+
+/**
+ * felix needs-browser <target> — the Action asks this before deciding to install a browser.
+ *
+ * Always exits 0. A lookup that fails must not kill the job: the worst outcome of "false" is that
+ * Felix runs and reports the browser checks as not run, which is visible and blocks VERIFIED.
+ * When GITHUB_OUTPUT is set it gets `needed=true|false` for the next step's `if:`.
+ */
+async function cmdNeedsBrowser(args) {
+  let needed = false;
+  let said;
+  try {
+    if (!args._[1]) throw new Error('usage: felix needs-browser <owner/repo#PR>');
+    const { resolveBrowserNeed } = require('../src/engine/browser-need');
+    const r = await resolveBrowserNeed({ target: args._[1], env: process.env });
+    needed = r.needed;
+    said = `Browser needed: ${r.needed ? 'yes' : 'no'}, because ${r.reason}.`;
+  } catch (e) {
+    said = `::warning::Felix could not tell whether this repo needs a browser, so none will be installed (${String(e.message).replace(/\s+/g, ' ')})`;
+  }
+  console.log(said);
+  if (process.env.GITHUB_OUTPUT) {
+    require('fs').appendFileSync(process.env.GITHUB_OUTPUT, `needed=${needed}\n`);
+  }
+  // Not process.exit(): right after a fetch, Node on Windows can abort on the still-closing socket.
+  // Leave the exit code at 0 and let the event loop drain, which is always a clean exit.
+  process.exitCode = 0;
 }
 
 /**
@@ -179,12 +208,13 @@ async function main() {
   }
 
   // Subcommands (wrapped so a bad target reports cleanly, like the run path).
-  if (['outcome', 'metrics', 'scan-outcomes', 'spec-sentinel', 'preflight'].includes(args._[0])) {
+  if (['outcome', 'metrics', 'scan-outcomes', 'spec-sentinel', 'preflight', 'needs-browser'].includes(args._[0])) {
     try {
       if (args._[0] === 'outcome') return await cmdOutcome(args);
       if (args._[0] === 'metrics') return await cmdMetrics(args);
       if (args._[0] === 'spec-sentinel') return await cmdSpecSentinel(args);
       if (args._[0] === 'preflight') return await cmdPreflight(args);
+      if (args._[0] === 'needs-browser') return await cmdNeedsBrowser(args);
       return await cmdScanOutcomes(args);
     } catch (e) {
       logger.err(e.message);

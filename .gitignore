@@ -6,3 +6,9 @@ node_modules/
 .felix-worktrees/
 coverage/
 .DS_Store
+
+# Session notes name private repos; this repo is public
+sessions/
+
+# Chromium downloaded by scripts/install-browser.sh
+.felix-browsers/

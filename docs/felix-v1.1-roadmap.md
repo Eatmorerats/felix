@@ -3,6 +3,10 @@
 _Status: research complete, nothing built. This is the "pick what to build" menu._
 _Date: 2026-07-17 · Felix @ v1.0.0, 68 tests green, 13 PRs shipped (12 merged, #11 open)._
 
+> ⚠️ **Corrected 2026-12-19:** the paper arXiv:2607.05904 does **not** support refute-first grading, as R2 and the
+> appendix below say. It tested a judge that commits to its *own* answer before seeing the candidate, on
+> school maths. See [verification-research-2026-12.md](./verification-research-2026-12.md).
+
 ---
 
 ## TL;DR — read this first

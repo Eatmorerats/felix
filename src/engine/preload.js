@@ -35,21 +35,38 @@
  * the same-UID `/proc` and ptrace reads that only a job or kernel boundary closes.
  */
 
+const fs = require('fs');
+const path = require('path');
 const Module = require('module');
 
 let cache = null;
 let originalLoad = null;
 
 /**
+ * Where `npm run browser:install` put the browser, or null to leave Playwright's own default
+ * alone (already set by the caller, or nothing installed there).
+ */
+function defaultBrowsersPath(env, root = path.join(__dirname, '..', '..')) {
+  if (env.PLAYWRIGHT_BROWSERS_PATH) return null;
+  const dir = path.join(root, '.felix-browsers');
+  return fs.existsSync(dir) ? dir : null;
+}
+
+/**
  * Load the optional/lazy dependencies once, at startup, before any untrusted code
- * has run. Each is independently optional — a missing one must never throw, because
- * a missing dev tool must never flip a verdict.
+ * has run. Each is independently optional — a missing one must never throw here.
+ * What a missing one MEANS differs: no Playwright means configured browser checks did not
+ * run, and verdict.js will not call that VERIFIED. No crap or deps tool is still just a soft skip.
  *
  * @returns {{playwrightChromium: object|null, supabaseCreateClient: Function|null,
  *            escomplex: object|null, c8BinPath: string|null}}
  */
 function preloadOptional() {
   if (cache) return cache;
+
+  // Playwright reads this once, when it loads. The Action sets it; a local run does not.
+  const browsers = defaultBrowsersPath(process.env);
+  if (browsers) process.env.PLAYWRIGHT_BROWSERS_PATH = browsers;
 
   let playwrightChromium = null;
   try {
@@ -72,7 +89,8 @@ function preloadOptional() {
   // The CRAP check's two tools. It is opt-in and runs INSIDE the sandbox, i.e. after the
   // untrusted step — so resolving these at call time is precisely the walk the lock exists
   // to forbid. Warmed here instead, on the same terms as the others: independently optional,
-  // never throwing, because a missing dev tool must not flip a verdict.
+  // never throwing. For these two a missing tool stays a soft skip: CRAP is advisory,
+  // so a missing dev tool must not flip a verdict. (Browser checks are different, see above.)
   let escomplex = null;
   try {
     escomplex = require('typhonjs-escomplex');
@@ -83,7 +101,6 @@ function preloadOptional() {
   // c8 is resolved for its BIN PATH, not its exports, so the path is what gets cached.
   let c8BinPath = null;
   try {
-    const path = require('path');
     const c8PkgPath = require.resolve('c8/package.json');
     const { bin } = require(c8PkgPath);
     // npm allows `bin` to be a string (command == package name) or a map.
@@ -168,6 +185,7 @@ function disarmModuleLock() {
 
 module.exports = {
   preloadOptional,
+  defaultBrowsersPath,
   getPlaywrightChromium,
   getSupabaseCreateClient,
   getEscomplex,

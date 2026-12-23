@@ -198,7 +198,8 @@ function buildFlows(driveResolved = {}) {
  * Grade one flow's outcome into a Tier-1-style check. Pure.
  *
  * Hard fail: a bad step, an uncaught page error, a failed assertion, a blown budget.
- * Soft skip: the browser never launched — a missing dev tool must not flip a verdict.
+ * Did not run: the browser never launched. That is a `skip` row marked `required`, and the
+ * verdict will not be VERIFIED while a configured flow never ran (see verdict.js).
  *
  * @param {object} flow  flow plan from validateFlow
  * @param {{launched:boolean, launchError?:string, failedStep?:number, error?:string,
@@ -206,7 +207,7 @@ function buildFlows(driveResolved = {}) {
  * @param {object} opts  resolved flow options
  */
 function interpretFlow(flow, obs, opts = DEFAULT_FLOWS_OPTS) {
-  const base = { name: `flow: ${flow.name}`, tier: 1, hard: true };
+  const base = { name: `flow: ${flow.name}`, tier: 1, hard: true, kind: 'flow', required: true };
 
   // A flow that couldn't even be parsed is the PR's fault → hard fail (guard #5).
   if (flow.invalid) {
@@ -215,8 +216,8 @@ function interpretFlow(flow, obs, opts = DEFAULT_FLOWS_OPTS) {
 
   if (!obs || !obs.launched) {
     return {
-      ...base, hard: false, status: 'skip',
-      detail: `flow skipped — ${(obs && obs.launchError) || 'browser unavailable'}`,
+      ...base, status: 'skip',
+      detail: `did not run: ${(obs && obs.launchError) || 'browser unavailable'}`,
       output: '',
     };
   }
@@ -252,6 +253,28 @@ function interpretFlow(flow, obs, opts = DEFAULT_FLOWS_OPTS) {
   }
 
   return { ...base, status: 'pass', detail: `${flow.name} — ${total} step(s) passed`, output: '' };
+}
+
+/**
+ * The FELIX_FLOW_* values out of an environment, and nothing else. Pure.
+ *
+ * The sandbox env is an allowlist that drops these, so without this every `valueEnv` flow failed
+ * with "is not set" in a real run.
+ */
+function pickFlowEnv(source = {}) {
+  return Object.fromEntries(Object.entries(source).filter(([k, v]) => k.startsWith(ENV_PREFIX) && v !== undefined));
+}
+
+/**
+ * Blank out stored flow values in a result. The page under test can put what was typed into an
+ * error message, and `detail` is printed in a public comment. Every nonempty value is blanked, even
+ * a one-digit PIN that makes the line hard to read: a leak is worse than a smudged report. Pure.
+ */
+function redactFlowValues(result, env = {}) {
+  const values = Object.values(pickFlowEnv(env)).map(String).filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  const scrub = (s) => values.reduce((out, v) => out.split(v).join('***'), String(s == null ? '' : s));
+  return { ...result, detail: scrub(result.detail), output: scrub(result.output) };
 }
 
 /** Resolve a fill/select value, honoring the FELIX_FLOW_ fence. Pure. */
@@ -388,8 +411,8 @@ async function runOneFlow(browser, flow, opts, env) {
 async function runFlows({ browser, skipReason, flows, opts = DEFAULT_FLOWS_OPTS, env = {} }) {
   if (!flows || flows.length === 0) return [];
 
-  // No browser → every VALID flow softly skips, but invalid ones still fail loud: a broken
-  // flow definition is a real defect in the PR and shouldn't hide behind missing infra.
+  // No browser → every VALID flow comes back as "did not run", but invalid ones still fail loud:
+  // a broken flow definition is a real defect in the PR and shouldn't hide behind missing infra.
   if (!browser) {
     return flows.map((f) => interpretFlow(f, { launched: false, launchError: skipReason || 'browser unavailable' }, opts));
   }
@@ -397,7 +420,7 @@ async function runFlows({ browser, skipReason, flows, opts = DEFAULT_FLOWS_OPTS,
   const results = [];
   for (const flow of flows) {
     if (flow.invalid) { results.push(interpretFlow(flow, { launched: true }, opts)); continue; }
-    results.push(interpretFlow(flow, await runOneFlow(browser, flow, opts, env), opts));
+    results.push(redactFlowValues(interpretFlow(flow, await runOneFlow(browser, flow, opts, env), opts), env));
   }
   return results;
 }
@@ -405,5 +428,5 @@ async function runFlows({ browser, skipReason, flows, opts = DEFAULT_FLOWS_OPTS,
 module.exports = {
   DEFAULT_FLOWS_OPTS, ENV_PREFIX, VERB_NAMES,
   resolveFlowOpts, normalizeStep, validateFlow, buildFlows, describeStep, interpretFlow,
-  resolveValue, runFlows,
+  resolveValue, runFlows, pickFlowEnv, redactFlowValues,
 };
