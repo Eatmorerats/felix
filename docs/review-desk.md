@@ -9,7 +9,7 @@ One queue and one count for every AI reviewer, across every repo and every agent
 | Nothing | Draft, fork, or documents only |
 | Waits | New push, Felix still running, a reviewer is answering, or CodeRabbit frees up within the hour |
 | Asks one reviewer | Felix has finished and no check is failing |
-| Flags it for you | A check failed, the PR has used its reviews, or no free review is left |
+| Flags it for you | A check failed, Felix is stuck, a sensitive PR cannot get two reviewers, the PR has used its reviews, or no free review is left |
 
 Order: **CodeRabbit, then Codex, then Greptile.** Pull requests touching `sensitiveGlobs` go first and
 need two different reviewers. Each PR gets two requests at most, or four if sensitive.
@@ -42,7 +42,12 @@ need two different reviewers. Each PR gets two requests at most, or four if sens
    install -m 600 /dev/null ~/.config/felix-desk/env
    nano ~/.config/felix-desk/env     # one line: DESK_GITHUB_TOKEN=...
    nano ~/.config/felix-desk/desk.config.json
-   sudo cp examples/desk/felix-review-desk.* /etc/systemd/system/
+   # Fill in this machine's user, Node path and report folder (change OUT to any folder you like)
+   OUT="$HOME/felix-desk-reports"; mkdir -p "$OUT"
+   for f in service timer; do
+     sed -e "s|@USER@|$USER|g; s|@HOME@|$HOME|g; s|@NODE@|$(command -v node)|g; s|@OUT@|$OUT|g" \
+       examples/desk/felix-review-desk.$f | sudo tee /etc/systemd/system/felix-review-desk.$f >/dev/null
+   done
    sudo systemctl daemon-reload && sudo systemctl enable --now felix-review-desk.timer
    ```
 
