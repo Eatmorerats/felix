@@ -1,0 +1,11 @@
+{
+  "repos": [
+    { "name": "your-name/your-repo" },
+    {
+      "name": "your-name/payments-app",
+      "reviewers": ["coderabbit", "codex"],
+      "sensitiveGlobs": ["**/*auth*/**", "**/*payroll*/**", "**/*tax*/**", "**/migrations/**"]
+    }
+  ],
+  "order": ["coderabbit", "codex", "greptile"]
+}

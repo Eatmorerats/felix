@@ -40,14 +40,14 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       const remaining = res.headers.get('x-ratelimit-remaining');
       if (remaining === '0') {
         const reset = new Date(Number(res.headers.get('x-ratelimit-reset')) * 1000);
-        throw new Error(`GitHub rate limited; resets at ${reset.toISOString()}`);
+        throw Object.assign(new Error(`GitHub rate limited; resets at ${reset.toISOString()}`), { status: 403 });
       }
     }
     const isJSON = (res.headers.get('content-type') || '').includes('json');
     const payload = isJSON ? await res.json() : await res.text();
     if (!res.ok) {
       const msg = isJSON && payload && payload.message ? payload.message : String(payload).slice(0, 200);
-      throw new Error(`GitHub ${method} ${endpoint} → ${res.status}: ${msg}`);
+      throw Object.assign(new Error(`GitHub ${method} ${endpoint} → ${res.status}: ${msg}`), { status: res.status });
     }
     return payload;
   }
@@ -103,6 +103,38 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
     /** Recent commits on the default branch (or a given ref) for outcome scans. */
     listCommits(owner, repo, { perPage = 100, sha } = {}) {
       return gh(`/repos/${owner}/${repo}/commits?per_page=${Math.min(perPage, 100)}${sha ? `&sha=${encodeURIComponent(sha)}` : ''}`);
+    },
+
+    // ── Used only by the review desk (desk.js) ──────────────────────────────
+    // Unlike the calls above, a 404 here throws: for the desk it means the token cannot see the
+    // repo, and "no open PRs" would be a quiet lie.
+    async listAll(endpoint, pick = (x) => x) {
+      const all = [];
+      for (let page = 1; page <= 20; page++) {
+        const res = await gh(`${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+        if (res === null) throw new Error(`GitHub GET ${endpoint} → 404 (does the token cover this repo?)`);
+        const batch = pick(res);
+        all.push(...batch);
+        if (batch.length < 100) break;
+      }
+      return all;
+    },
+    listOpenPRs(owner, repo) { return this.listAll(`/repos/${owner}/${repo}/pulls?state=open`); },
+    listReviews(owner, repo, number) { return this.listAll(`/repos/${owner}/${repo}/pulls/${number}/reviews`); },
+    listComments(owner, repo, number) { return this.listAll(`/repos/${owner}/${repo}/issues/${number}/comments`); },
+    listCheckRuns(owner, repo, sha) {
+      return this.listAll(`/repos/${owner}/${repo}/commits/${sha}/check-runs?filter=latest`, (r) => r.check_runs);
+    },
+    async postStrict(endpoint, body) {
+      const res = await gh(endpoint, { method: 'POST', body });
+      if (res === null) throw Object.assign(new Error(`GitHub POST ${endpoint} → 404`), { status: 404 });
+      return res;
+    },
+    createComment(owner, repo, number, body) {
+      return this.postStrict(`/repos/${owner}/${repo}/issues/${number}/comments`, { body });
+    },
+    setStatus(owner, repo, sha, { context, state, description }) {
+      return this.postStrict(`/repos/${owner}/${repo}/statuses/${sha}`, { context, state, description });
     },
 
     /** Create or update the single Felix verdict comment on the PR. */
