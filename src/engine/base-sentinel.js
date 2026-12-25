@@ -21,6 +21,10 @@ const { logger } = require('./util/logger');
 const { createGitHub } = require('./github');
 
 const CHECK_NAME = 'Felix base';
+// `external_id` when a run tested nothing. A marker rather than '', so it always overwrites an
+// earlier SHA.
+const NOT_TESTED = 'not-tested';
+const SHA = /^[0-9a-f]{40,64}$/;
 
 const short = (sha) => String(sha || '').slice(0, 7);
 const foot = `\n\n<sub>Felix v${version} · base freshness check</sub>`;
@@ -58,11 +62,15 @@ function describe({ outcome, baseRef, testedBaseSha, movedTo, reason }) {
           + 'Re-run Felix before merging.',
       };
     case 'skipped':
+    case 'refused': {
+      // A refusal is Felix declining to grade, so it must not read as passing the way a skip does.
+      const refused = outcome === 'refused';
       return {
-        conclusion: 'neutral',
+        conclusion: refused ? 'failure' : 'neutral',
         title: `Not tested: ${reason} (${baseRef}${at})`,
-        summary: `## Felix — base ⏭️ **NOT TESTED**\n\nFelix did not run this PR's code: ${reason}.`,
+        summary: `## Felix — base ${refused ? '❌' : '⏭️'} **NOT TESTED**\n\nFelix did not run this PR's code: ${reason}.`,
       };
+    }
     default:
       throw new Error(`unknown "${CHECK_NAME}" outcome: ${outcome}`);
   }
@@ -71,8 +79,8 @@ function describe({ outcome, baseRef, testedBaseSha, movedTo, reason }) {
 /**
  * The verify run's half. Best-effort, behind the same guards as the verdict check.
  *
- * `external_id` is the SHA the sentinel compares against. A skipped run clears it, because a
- * run that tested nothing has nothing to go out of date.
+ * `external_id` is the SHA the sentinel compares against. A run that tested nothing marks it
+ * `not-tested`, because it has nothing to go out of date.
  */
 async function publishBaseCheck({ gh, owner, repo, headSha, post, dryRun, env, ...what }) {
   if (!post || dryRun || env.FELIX_CHECK_RUN === 'false' || !headSha) return false;
@@ -84,7 +92,7 @@ async function publishBaseCheck({ gh, owner, repo, headSha, post, dryRun, env, .
       conclusion,
       title,
       summary: summary + foot,
-      externalId: what.outcome === 'skipped' ? '' : (what.testedBaseSha || ''),
+      externalId: (!['skipped', 'refused'].includes(what.outcome) && what.testedBaseSha) || NOT_TESTED,
     });
     return true;
   } catch (e) {
@@ -137,7 +145,7 @@ async function runBaseSentinel(opts) {
     try {
       const run = await gh.getCheckRun(owner, repo, pr.head.sha, CHECK_NAME);
       // No check, or no tested SHA on it, means there is nothing to expire.
-      if (!run || !run.external_id || run.external_id === tip) continue;
+      if (!run || !SHA.test(run.external_id) || run.external_id === tip) continue;
       stale.push(pr.number);
       if (!post || dryRun) {
         logger.info(`dry-run — not publishing. #${pr.number} is out of date`);

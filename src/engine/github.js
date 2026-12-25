@@ -161,8 +161,8 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
         status: 'completed',
         conclusion,
         output: { title: title || '', summary: (summary || '').slice(0, 65000) },
-        // Left out when not given, so a PATCH keeps the value already stored. '' clears it.
-        ...(externalId !== undefined ? { external_id: externalId } : {}),
+        // Left out when not given, so a PATCH keeps the value already stored.
+        ...(externalId ? { external_id: externalId } : {}),
       };
       let existing = null;
       try {

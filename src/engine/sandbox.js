@@ -75,11 +75,12 @@ async function createSandbox({ repoPath, headSha, prNumber, baseRef, baseSha, to
     if (fetched.code !== 0 || (await haveBase()).code !== 0) {
       // This text reaches the PR comment, so the credential is scrubbed even though git does
       // not normally print it.
-      let said = String(fetched.combined || '').slice(-500);
+      // Scrubbed BEFORE the cut, which could otherwise leave half a secret that no longer matches.
+      let said = String(fetched.combined || '');
       for (const secret of [token, token && basic(token)]) {
         if (secret) said = said.split(secret).join('***');
       }
-      throw baseError('base_unavailable', `Felix could not fetch the base branch "${baseRef}": ${said}`, testedBaseSha);
+      throw baseError('base_unavailable', `Felix could not fetch the base branch "${baseRef}": ${said.slice(-500)}`, testedBaseSha);
     }
   }
 

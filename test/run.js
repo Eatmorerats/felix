@@ -3981,9 +3981,14 @@ atest('the refusal publishes a FAILING check run before it throws', async () => 
     await assert.rejects(() => felixRun({
       target: 'o/r#1', repoPath, dryRun: false, post: true, env: { GITHUB_TOKEN: 't' },
     }), /unproven/);
-    // "Felix base" reports beside it (neutral, not tested); this is about the verdict check.
-    const published = restore.calls.filter((c) => c.method === 'POST' && /\/check-runs$/.test(c.url))
-      .map((c) => JSON.parse(c.body)).filter((c) => c.name === 'Felix verdict');
+    // "Felix base" reports beside it, also as a failure: nothing was tested, and it must not pass.
+    const all = restore.calls.filter((c) => c.method === 'POST' && /\/check-runs$/.test(c.url))
+      .map((c) => JSON.parse(c.body));
+    const base = all.find((c) => c.name === 'Felix base');
+    assert.strictEqual(base.conclusion, 'failure');
+    assert.match(base.output.title, /^Not tested: verdict store unavailable \(main/);
+    assert.strictEqual(base.external_id, 'not-tested');
+    const published = all.filter((c) => c.name === 'Felix verdict');
     assert.strictEqual(published.length, 1, 'exactly one check run must be published on a refusal');
     const payload = published[0];
     assert.strictEqual(payload.conclusion, 'failure',
@@ -5497,14 +5502,14 @@ atest('BASE — a failed base fetch is INSUFFICIENT EVIDENCE with its own cause,
   assert.strictEqual(base.output.title, 'Could not reach develop @aaaaaaa');
 });
 
-atest('BASE — an API that will not give the tip publishes "Could not reach", with no external_id', async () => {
+atest('BASE — an API that will not give the tip publishes "Could not reach", marked not-tested', async () => {
   const fx = baseFixture();
   const { checks, tier1Calls } = await runOnFixture(fx, { tips: [null] });
   assert.strictEqual(tier1Calls.length, 0);
   const base = checks.find((c) => c.name === BASE_CHECK);
   assert.strictEqual(base.conclusion, 'failure');
   assert.strictEqual(base.output.title, 'Could not reach develop');
-  assert.strictEqual(base.external_id, '');
+  assert.strictEqual(base.external_id, 'not-tested');
 });
 
 atest('BASE — a base that moved during the run is published as out of date, not as tested', async () => {
@@ -5516,7 +5521,7 @@ atest('BASE — a base that moved during the run is published as out of date, no
   assert.strictEqual(base.external_id, fx.baseTip);
 });
 
-atest('BASE — a draft and a docs-only PR get a neutral "Not tested" with no external_id', async () => {
+atest('BASE — a draft and a docs-only PR get a neutral "Not tested" marked not-tested', async () => {
   const cases = [
     { pr: { draft: true }, title: 'Not tested: draft pull request (main @abc1234)' },
     { pr: {}, files: [{ filename: 'README.md', status: 'modified' }], title: 'Not tested: only non-behavioral files changed (main @abc1234)' },
@@ -5537,7 +5542,7 @@ atest('BASE — a draft and a docs-only PR get a neutral "Not tested" with no ex
         .map((x) => JSON.parse(x.body)).find((x) => x.name === BASE_CHECK);
       assert.strictEqual(base.conclusion, 'neutral');
       assert.strictEqual(base.output.title, c.title);
-      assert.strictEqual(base.external_id, '');
+      assert.strictEqual(base.external_id, 'not-tested');
     } finally { restore(); fs.rmSync(repoPath, { recursive: true, force: true }); }
   }
 });
@@ -5689,8 +5694,8 @@ atest('BASE SENTINEL — a PR Felix never tested is left alone', async () => {
   assert.strictEqual(writes.length, 0);
 });
 
-atest('BASE SENTINEL — a run with no external_id (skipped, or never reached the base) is left alone', async () => {
-  const { result, writes } = await sentinelOn({ prs: [openPR(1), openPR(2)], tested: { head1: '', head2: null } });
+atest('BASE SENTINEL — a run whose external_id is not a SHA (skipped, or never reached the base) is left alone', async () => {
+  const { result, writes } = await sentinelOn({ prs: [openPR(1), openPR(2), openPR(3)], tested: { head1: 'not-tested', head2: null, head3: '' } });
   assert.deepStrictEqual(result.stale, []);
   assert.strictEqual(writes.length, 0);
 });

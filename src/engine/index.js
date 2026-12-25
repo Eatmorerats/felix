@@ -205,8 +205,8 @@ async function run(opts) {
   const baseCheck = { gh, owner, repo, headSha, baseRef: pr.base.ref, post, dryRun, env };
   // Every exit that tests nothing still says so on "Felix base", so a Required check is not
   // left pending and an earlier "Tested against" does not stand for a run that tested nothing.
-  const notTested = async (reason) => publishBaseCheck({
-    ...baseCheck, outcome: 'skipped', reason, testedBaseSha: await liveBaseSha(),
+  const notTested = async (reason, outcome = 'skipped') => publishBaseCheck({
+    ...baseCheck, outcome, reason, testedBaseSha: await liveBaseSha(),
   });
 
   // Trigger gate: drafts are deferred; forks can't reach the judge secret.
@@ -319,7 +319,7 @@ async function run(opts) {
   });
   if (refusal.refuse) {
     await publishRefusal({ gh, owner, repo, headSha, reason: refusal.reason, post, dryRun, env });
-    await notTested('verdict store unavailable');
+    await notTested('verdict store unavailable', 'refused');
     throw new Error(refusal.reason);
   }
   if (!prior.available) {
