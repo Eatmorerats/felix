@@ -138,6 +138,13 @@ node bin/felix.js owner/repo#42 --post --repo-path /path/to/clone
 
 Exit codes: `0` VERIFIED/SKIPPED · `1` NOT VERIFIED · `2` INSUFFICIENT EVIDENCE · `3` error.
 
+## Sharing AI reviewers across repos
+
+`felix desk` runs on a private machine and hands each open PR to **one** outside AI reviewer
+(CodeRabbit, Codex or Greptile), after Felix finishes. It keeps one count across all your repos, falls
+back when a reviewer's included allowance is used, and never buys a review. It is watch-only until you
+add `--live`. Setup: [docs/review-desk.md](docs/review-desk.md).
+
 ## Pre-flight: run Felix before the PR exists
 
 `felix preflight` verifies your **working tree** — uncommitted and untracked changes included —
