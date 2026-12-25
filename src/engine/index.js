@@ -438,13 +438,18 @@ async function run(opts) {
   // The "Felix base" check: what this run was tested against. After finalize, so it is never
   // published for a run that died part-way, and finalize's log-before-check order is untouched.
   if (sandbox) {
-    // A run takes minutes and the base can move under it. The sentinel cannot catch that: at
-    // the time of that push there was no check on this PR to expire.
+    // A run takes minutes and the base can move under it. Publish FIRST, then read the tip: a
+    // push before the read is caught here, and one after it finds a check for the sentinel to
+    // expire. Read first and a push in between is seen by neither.
     const tested = sandbox.testedBaseSha;
+    await publishBaseCheck({ ...baseCheck, outcome: 'tested', testedBaseSha: tested });
     const now = await liveBaseSha();
     // No answer is not a pass: without the tip, "still current" cannot be claimed.
-    const outcome = !now ? 'unavailable' : now !== tested ? 'moved' : 'tested';
-    await publishBaseCheck({ ...baseCheck, outcome, testedBaseSha: tested, movedTo: now });
+    if (now !== tested) {
+      await publishBaseCheck({
+        ...baseCheck, outcome: now ? 'moved' : 'unavailable', testedBaseSha: tested, movedTo: now, mustPublish: true,
+      });
+    }
   } else if (baseProblem) {
     await publishBaseCheck({
       ...baseCheck,

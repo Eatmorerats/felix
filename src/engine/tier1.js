@@ -9,6 +9,7 @@
  * informational. Outputs are tailed and handed to the judge + the comment.
  */
 
+const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const picomatch = require('picomatch');
@@ -204,6 +205,28 @@ function changedTestFiles(files, config) {
     .map((f) => f.filename);
 }
 
+/**
+ * Where the base branch moved files to: old path -> new path between the PR head and HEAD (the
+ * merge). Empty when that cannot be read.
+ */
+function renamesSince(repoRoot, headSha) {
+  const moved = new Map();
+  try {
+    const out = execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'diff', '-M', '--name-status', '-z', headSha, 'HEAD'], {
+      cwd: repoRoot, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024,
+    }).toString('utf8').split('\0');
+    // -z: status, path, and for a rename or copy a second path.
+    for (let i = 0; i + 1 < out.length;) {
+      const two = /^[RC]/.test(out[i]);
+      if (out[i].startsWith('R')) moved.set(out[i + 1], out[i + 2]);
+      i += two ? 3 : 2;
+    }
+  } catch (e) {
+    logger.warn(`could not list renames since the PR head: ${e.message}`);
+  }
+  return moved;
+}
+
 async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
@@ -260,6 +283,13 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   } else {
     results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, head }));
   }
+
+  // Where each targeted test file is in THIS tree: the newer base may have renamed it, and the
+  // API still names it by its PR path. Resolved now, before any PR code can touch the repo.
+  const changed = changedTestFiles(files, config).slice(0, 10);
+  const inTree = (file) => fs.existsSync(path.join(scanRoot, file));
+  const moved = changed.every(inTree) ? new Map() : renamesSince(scanRoot, headSha);
+  const targets = changed.map((file) => ({ file, at: inTree(file) ? file : moved.get(file) }));
 
   // Install is the only step allowed network access (to fetch dependencies).
   const install = await runCheck({
@@ -347,12 +377,18 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   // Targeted re-run of changed test files (soft, fast signal).
-  const changed = changedTestFiles(files, config);
-  if (changed.length && c.testOne && c.testOne.trim()) {
-    for (const file of changed.slice(0, 10)) {
+  if (targets.length && c.testOne && c.testOne.trim()) {
+    for (const { file, at } of targets) {
+      if (!at) {
+        results.push({
+          name: `testOne: ${file}`, tier: 1, status: 'skip', hard: false,
+          detail: 'not run: the file is not in the merged tree and no new path for it was found', output: '',
+        });
+        continue;
+      }
       results.push(await runCheck({
         name: `testOne: ${file}`, hard: false,
-        cmd: subst(c.testOne, file), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
+        cmd: subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
       }));
     }
   }

@@ -77,16 +77,17 @@ function describe({ outcome, baseRef, testedBaseSha, movedTo, reason }) {
 }
 
 /**
- * The verify run's half. Best-effort, behind the same guards as the verdict check.
+ * The verify run's half. Best-effort, behind the same guards as the verdict check, unless
+ * `mustPublish`: then a failed write throws, for the case where it is replacing a green.
  *
  * `external_id` is the SHA the sentinel compares against. A run that tested nothing marks it
  * `not-tested`, because it has nothing to go out of date.
  */
-async function publishBaseCheck({ gh, owner, repo, headSha, post, dryRun, env, ...what }) {
+async function publishBaseCheck({ gh, owner, repo, headSha, post, dryRun, env, mustPublish = false, ...what }) {
   if (!post || dryRun || env.FELIX_CHECK_RUN === 'false' || !headSha) return false;
   try {
     const { conclusion, title, summary } = describe(what);
-    await gh.createCheckRun(owner, repo, {
+    const written = await gh.createCheckRun(owner, repo, {
       headSha,
       name: CHECK_NAME,
       conclusion,
@@ -94,8 +95,13 @@ async function publishBaseCheck({ gh, owner, repo, headSha, post, dryRun, env, .
       summary: summary + foot,
       externalId: (!['skipped', 'refused'].includes(what.outcome) && what.testedBaseSha) || NOT_TESTED,
     });
+    // The client answers a 404 with null rather than throwing.
+    if (mustPublish && written === null) throw new Error('GitHub did not accept the check run.');
     return true;
   } catch (e) {
+    if (mustPublish) {
+      throw new Error(`could not replace the passing ${CHECK_NAME} check run, which may now be out of date: ${e.message}`);
+    }
     logger.warn(`could not publish the ${CHECK_NAME} check run: ${e.message}`);
     return false;
   }
@@ -146,13 +152,20 @@ async function runBaseSentinel(opts) {
       const run = await gh.getCheckRun(owner, repo, pr.head.sha, CHECK_NAME);
       // No check, or no tested SHA on it, means there is nothing to expire.
       if (!run || !SHA.test(run.external_id) || run.external_id === tip) continue;
-      stale.push(pr.number);
       if (!post || dryRun) {
+        stale.push(pr.number);
         logger.info(`dry-run — not publishing. #${pr.number} is out of date`);
         continue;
       }
-      // No externalId: the stored one stays the SHA Felix really tested.
+      // A verify run may have written since the read above. The Checks API has no
+      // compare-and-swap, so reading again narrows that window but cannot close it. It fails
+      // safe: the write below carries the OLD SHA with a failure, so a lost race shows
+      // "Out of date" (re-running Felix fixes it) and never a green for an old base.
+      const latest = await gh.getCheckRun(owner, repo, pr.head.sha, CHECK_NAME);
+      if (latest && latest.external_id === tip) continue;
+      stale.push(pr.number);
       await gh.createCheckRun(owner, repo, {
+        externalId: run.external_id,
         headSha: pr.head.sha,
         name: CHECK_NAME,
         conclusion: 'failure',

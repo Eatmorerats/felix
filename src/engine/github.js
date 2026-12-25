@@ -81,14 +81,15 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
     /** Every open PR into one base branch. */
     async listOpenPRs(owner, repo, base) {
       const prs = [];
-      for (let page = 1; page <= 30; page++) {
+      for (let page = 1; page <= 200; page++) {
         const batch = await gh(`/repos/${owner}/${repo}/pulls?state=open&base=${encodeURIComponent(base)}&per_page=100&page=${page}`);
         // A 404 must not read as "no open PRs": that would leave every stale check green.
         if (!batch) throw new Error(`Could not list pull requests for ${owner}/${repo} (not found, or no access).`);
         prs.push(...batch);
-        if (batch.length < 100) break;
+        if (batch.length < 100) return prs;
       }
-      return prs;
+      // A partial list would leave the PRs past it green, so say so instead.
+      throw new Error(`${owner}/${repo} has more open pull requests into ${base} than Felix will page through (${prs.length}+).`);
     },
 
     /** The latest check run of one name on a commit, or null when there is none. */

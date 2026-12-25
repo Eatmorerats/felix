@@ -35,7 +35,7 @@ const {
   couplingDelta, buildForbiddenRules, renderDcConfig, buildDepsRow,
 } = require('../src/engine/deps');
 const picomatchLib = require('picomatch');
-const { parseTarget } = require('../src/engine/github');
+const { parseTarget, createGitHub } = require('../src/engine/github');
 const { render, renderFreeze } = require('../src/engine/comment');
 const {
   resolveFreeze, pinnableFingerprint, decideSpecDrift, decideAttempts, refuseOnUnprovenFreeze,
@@ -5391,7 +5391,7 @@ async function sandboxOn(fx, over = {}) {
 }
 
 /** Drive the real run() against a fixture with GitHub stubbed. Records any Tier 1 call. */
-async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], files } = {}) {
+async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], files, failBaseWrite } = {}) {
   const restore = stubGitHubFor({ commands: { test: 'true' } }, {
     body: '## Acceptance criteria\n- [ ] POST /api/x returns 201\n',
     head: { sha: fx.headSha, repo: { fork: false, full_name: 'o/r' } },
@@ -5400,10 +5400,18 @@ async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], file
   // The branch tip over the API: each read takes the next of `tips`, and the last one repeats.
   const stubbed = globalThis.fetch;
   let reads = 0;
+  let baseWrites = 0;
+  // What had been published by the time of each tip read.
+  const publishedAtRead = [];
   globalThis.fetch = async (url, init) => {
     const reply = (body) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body });
+    const isBaseWrite = init && init.method === 'POST' && /\/check-runs$/.test(String(url)) && JSON.parse(init.body).name === BASE_CHECK;
+    if (isBaseWrite && ++baseWrites === failBaseWrite) {
+      return { ok: false, status: 500, headers: { get: () => 'application/json' }, json: async () => ({ message: 'boom' }) };
+    }
     if (files && /\/files/.test(String(url))) return reply(files);
     if (!/\/git\/ref\/heads\//.test(String(url))) return stubbed(url, init);
+    publishedAtRead.push(baseWrites);
     const sha = tips[Math.min(reads++, tips.length - 1)];
     return reply(sha ? { object: { sha } } : {});
   };
@@ -5415,7 +5423,7 @@ async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], file
   try {
     const result = await felixRun({ target: 'o/r#1', repoPath: fx.work, dryRun: false, post: true, env: { GITHUB_TOKEN: 't' }, deps: { runTier1: fakeTier1 } });
     const checks = restore.calls.filter((c) => c.method === 'POST' && /\/check-runs$/.test(c.url)).map((c) => JSON.parse(c.body));
-    return { result, checks, tier1Calls };
+    return { result, checks, tier1Calls, publishedAtRead };
   } finally {
     restore();
     disarmModuleLock();
@@ -5514,11 +5522,37 @@ atest('BASE — an API that will not give the tip publishes "Could not reach", m
 
 atest('BASE — a base that moved during the run is published as out of date, not as tested', async () => {
   const fx = baseFixture();
-  const { checks } = await runOnFixture(fx, { tips: [fx.baseTip, 'def5678' + '0'.repeat(33)] });
-  const base = checks.find((c) => c.name === BASE_CHECK);
-  assert.strictEqual(base.conclusion, 'failure');
-  assert.strictEqual(base.output.title, 'Out of date: develop moved to def5678 while Felix was testing');
-  assert.strictEqual(base.external_id, fx.baseTip);
+  const { checks, publishedAtRead } = await runOnFixture(fx, { tips: [fx.baseTip, 'def5678' + '0'.repeat(33)] });
+  // The tip is read AFTER the pass is published, so no push can fall between the two unseen.
+  assert.deepStrictEqual(publishedAtRead, [0, 1]);
+  const [first, last] = checks.filter((c) => c.name === BASE_CHECK);
+  assert.strictEqual(first.conclusion, 'success');
+  assert.strictEqual(last.conclusion, 'failure');
+  assert.strictEqual(last.output.title, 'Out of date: develop moved to def5678 while Felix was testing');
+  assert.strictEqual(last.external_id, fx.baseTip);
+});
+
+atest('BASE — a tip that cannot be re-read after publishing turns the pass into "Could not reach"', async () => {
+  const fx = baseFixture();
+  const { checks } = await runOnFixture(fx, { tips: [fx.baseTip, null] });
+  const last = checks.filter((c) => c.name === BASE_CHECK).pop();
+  assert.strictEqual(last.conclusion, 'failure');
+  assert.strictEqual(last.output.title, `Could not reach develop @${fx.baseTip.slice(0, 7)}`);
+  assert.strictEqual(last.external_id, fx.baseTip);
+});
+
+atest('BASE — a failure to replace a stale pass throws, so the job goes red', async () => {
+  const fx = baseFixture();
+  await assert.rejects(
+    () => runOnFixture(fx, { tips: [fx.baseTip, 'def5678' + '0'.repeat(33)], failBaseWrite: 2 }),
+    /may now be out of date/
+  );
+  // A client 404 comes back as null, not a throw, and must count as a failure too.
+  const gone = { createCheckRun: async () => null };
+  await assert.rejects(() => publishBaseCheck({
+    gh: gone, owner: 'o', repo: 'r', headSha: 'h', baseRef: 'develop', testedBaseSha: fx.baseTip,
+    outcome: 'moved', movedTo: 'a', post: true, dryRun: false, env: {}, mustPublish: true,
+  }), /did not accept/);
 });
 
 atest('BASE — a draft and a docs-only PR get a neutral "Not tested" marked not-tested', async () => {
@@ -5659,7 +5693,9 @@ async function sentinelOn({ prs, tested, ref = 'refs/heads/develop', event = { a
       body = prs.slice((page - 1) * 100, page * 100);
     } else if (check) {
       const sha = check[1];
-      body = { check_runs: sha in tested ? [{ id: 9, name: 'Felix base', external_id: tested[sha] }] : [] };
+      // An array answers successive reads in turn, for a write that lands between them.
+      const value = Array.isArray(tested[sha]) ? tested[sha].shift() : tested[sha];
+      body = { check_runs: sha in tested ? [{ id: 9, name: 'Felix base', external_id: value }] : [] };
     }
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body };
   };
@@ -5678,7 +5714,7 @@ atest('BASE SENTINEL — a stale PR gets a failing "Felix base"', async () => {
   assert.strictEqual(writes[0].body.conclusion, 'failure');
   assert.strictEqual(writes[0].body.output.title, 'Out of date: develop moved to def5678 since Felix tested this');
   assert.match(writes[0].body.output.summary, /Re-run Felix before merging/);
-  assert.ok(!('external_id' in writes[0].body), 'the tested SHA must not be overwritten');
+  assert.strictEqual(writes[0].body.external_id, OLD_TIP, 'written explicitly: the stale SHA that was judged');
   assert.ok(calls.some((c) => /state=open&base=develop/.test(c.path)));
 });
 
@@ -5698,6 +5734,62 @@ atest('BASE SENTINEL — a run whose external_id is not a SHA (skipped, or never
   const { result, writes } = await sentinelOn({ prs: [openPR(1), openPR(2), openPR(3)], tested: { head1: 'not-tested', head2: null, head3: '' } });
   assert.deepStrictEqual(result.stale, []);
   assert.strictEqual(writes.length, 0);
+});
+
+atest('BASE SENTINEL — a PR re-tested between the read and the write is skipped', async () => {
+  const { result, writes } = await sentinelOn({ prs: [openPR(1)], tested: { head1: [OLD_TIP, NEW_TIP] } });
+  assert.deepStrictEqual(result.stale, []);
+  assert.strictEqual(writes.length, 0);
+});
+
+atest('BASE SENTINEL — a stale PR on page 31 is still marked', async () => {
+  const prs = Array.from({ length: 3001 }, (_, i) => openPR(i + 1));
+  const { result, writes } = await sentinelOn({ prs, tested: { head3001: OLD_TIP } });
+  assert.strictEqual(result.open, 3001);
+  assert.deepStrictEqual(result.stale, [3001]);
+  assert.strictEqual(writes.length, 1);
+});
+
+atest('BASE SENTINEL — past the page cap it throws rather than return a partial list', async () => {
+  const prior = globalThis.fetch;
+  const full = Array.from({ length: 100 }, (_, i) => openPR(i));
+  let pages = 0;
+  globalThis.fetch = async () => { pages++; return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => full }; };
+  try {
+    await assert.rejects(() => createGitHub('t').listOpenPRs('o', 'r', 'develop'), /more open pull requests/);
+    assert.strictEqual(pages, 200);
+  } finally { globalThis.fetch = prior; }
+});
+
+atest('BASE (real git) — a targeted test the base renamed runs at its new path, or is skipped with a note', async () => {
+  const fx = baseFixture();
+  const body = Array.from({ length: 30 }, (_, i) => `const line${i} = ${i};\n`).join('');
+  const commit = (file, text) => {
+    fs.writeFileSync(path.join(fx.work, file), text);
+    fx.git(fx.work, 'add', '-A');
+    fx.git(fx.work, 'commit', '-q', '-m', file);
+    return fx.git(fx.work, 'rev-parse', 'HEAD');
+  };
+  fx.git(fx.work, 'checkout', '-q', '-B', 'develop', fx.baseTip);
+  const shared = commit('old.test.js', body);
+  fx.git(fx.work, 'checkout', '-q', '-B', 'feature', shared);
+  const headSha = commit('old.test.js', `${body}const added = 1;\n`);
+  fx.git(fx.work, 'checkout', '-q', 'develop');
+  fx.git(fx.work, 'mv', 'old.test.js', 'new.test.js');
+  fx.git(fx.work, 'commit', '-q', '-m', 'rename');
+  const { sandbox } = await sandboxOn(fx, { headSha, baseSha: fx.git(fx.work, 'rev-parse', 'HEAD') });
+  try {
+    const { results } = await runTier1({
+      cwd: sandbox.dir, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config: { commands: { testOne: 'node {file}' } },
+      files: [{ filename: 'old.test.js', status: 'modified' }, { filename: 'nowhere.test.js', status: 'modified' }],
+      repoPath: fx.work, headSha, secretsAtHead: true,
+    });
+    const ran = results.find((r) => r.name === 'testOne: old.test.js');
+    assert.strictEqual(ran.status, 'pass', ran.output);
+    const skipped = results.find((r) => r.name === 'testOne: nowhere.test.js');
+    assert.strictEqual(skipped.status, 'skip');
+    assert.match(skipped.detail, /not in the merged tree/);
+  } finally { await sandbox.teardown(); fs.rmSync(fx.root, { recursive: true, force: true }); }
 });
 
 atest('BASE SENTINEL — re-running an old push compares with the live tip, not event.after', async () => {
