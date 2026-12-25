@@ -193,6 +193,22 @@ async function run(opts) {
 
   const fetchBaseConfig = baseConfigFetcher(gh, owner, repo, { baseSha: pr.base.sha, baseRef: pr.base.ref });
 
+  // The base tip as it is now. Null when the API will not say, which is never a reason to crash.
+  const liveBaseSha = async () => {
+    try {
+      return await gh.getBranchSha(owner, repo, pr.base.ref);
+    } catch (e) {
+      logger.warn(`could not read the tip of ${pr.base.ref}: ${e.message}`);
+      return null;
+    }
+  };
+  const baseCheck = { gh, owner, repo, headSha, baseRef: pr.base.ref, post, dryRun, env };
+  // Every exit that tests nothing still says so on "Felix base", so a Required check is not
+  // left pending and an earlier "Tested against" does not stand for a run that tested nothing.
+  const notTested = async (reason) => publishBaseCheck({
+    ...baseCheck, outcome: 'skipped', reason, testedBaseSha: await liveBaseSha(),
+  });
+
   // Trigger gate: drafts are deferred; forks can't reach the judge secret.
   const gate = triggerGate(pr);
   if (gate.draft) {
@@ -204,8 +220,10 @@ async function run(opts) {
     try {
       draftGating = resolveGating((await loadConfig({ repoPath, fetchBaseConfig })).config);
     } catch (_) { /* keep defaults */ }
-    return finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource: null, detected: false, env,
+    const skipped = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource: null, detected: false, env,
       verdictObj: compose({ trigger: gate }), spec: null, tier1: [], tier3: null, gating: draftGating, labels });
+    await notTested('draft pull request');
+    return skipped;
   }
   if (gate.fork) logger.info('fork PR — Tier 3 judge will be skipped (secret unavailable on forks)');
 
@@ -240,8 +258,10 @@ async function run(opts) {
 
   if (triage.skipped) {
     logger.info('only non-behavioral files changed → SKIPPED');
-    return finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
+    const skipped = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
       verdictObj: compose({ triage }), spec: null, tier1: [], tier3: null, gating, labels });
+    await notTested('only non-behavioral files changed');
+    return skipped;
   }
 
   // (4) Spec.
@@ -299,6 +319,7 @@ async function run(opts) {
   });
   if (refusal.refuse) {
     await publishRefusal({ gh, owner, repo, headSha, reason: refusal.reason, post, dryRun, env });
+    await notTested('verdict store unavailable');
     throw new Error(refusal.reason);
   }
   if (!prior.available) {
@@ -338,7 +359,10 @@ async function run(opts) {
   armModuleLock();
 
   try {
-    sandbox = await createSandbox({ repoPath, headSha, prNumber: number, baseRef: pr.base.ref });
+    sandbox = await createSandbox({
+      repoPath, headSha, prNumber: number, baseRef: pr.base.ref,
+      baseSha: await liveBaseSha(), token: env.GITHUB_TOKEN,
+    });
     logger.info(`testing against ${pr.base.ref} @${sandbox.testedBaseSha.slice(0, 7)}${sandbox.baseAhead ? ' (merged in)' : ' (already in the PR)'}`);
     // Resolved, not joined: workdir is base-sourced now, but the sandbox is a worktree of PR
     // content, so the directory it names can be a symlink the PR planted. Throws on escape —
@@ -356,6 +380,7 @@ async function run(opts) {
     const t1 = await runTier1({
       cwd, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config, files: triage.behavioral,
       repoPath, baseSha: pr.base.sha, headSha, filesAll: files,
+      secretsAtHead: true,
     });
     tier1 = t1.results;
     installFailed = t1.installFailed;
@@ -412,11 +437,20 @@ async function run(opts) {
 
   // The "Felix base" check: what this run was tested against. After finalize, so it is never
   // published for a run that died part-way, and finalize's log-before-check order is untouched.
-  const publish = { gh, owner, repo, headSha, post, dryRun, env };
   if (sandbox) {
-    await publishBaseCheck({ ...publish, baseRef: pr.base.ref, testedBaseSha: sandbox.testedBaseSha });
-  } else if (baseProblem && baseProblem.cause === 'base_conflict') {
-    await publishBaseCheck({ ...publish, baseRef: pr.base.ref, testedBaseSha: baseProblem.testedBaseSha, conflict: true });
+    // A run takes minutes and the base can move under it. The sentinel cannot catch that: at
+    // the time of that push there was no check on this PR to expire.
+    const tested = sandbox.testedBaseSha;
+    const now = await liveBaseSha();
+    // No answer is not a pass: without the tip, "still current" cannot be claimed.
+    const outcome = !now ? 'unavailable' : now !== tested ? 'moved' : 'tested';
+    await publishBaseCheck({ ...baseCheck, outcome, testedBaseSha: tested, movedTo: now });
+  } else if (baseProblem) {
+    await publishBaseCheck({
+      ...baseCheck,
+      outcome: baseProblem.cause === 'base_conflict' ? 'conflict' : 'unavailable',
+      testedBaseSha: baseProblem.testedBaseSha,
+    });
   }
   return result;
 }

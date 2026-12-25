@@ -71,6 +71,13 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       return files;
     },
 
+    /** The commit a branch points at right now, or null when there is no such branch. */
+    async getBranchSha(owner, repo, branch) {
+      const encoded = String(branch).split('/').map(encodeURIComponent).join('/');
+      const ref = await gh(`/repos/${owner}/${repo}/git/ref/heads/${encoded}`);
+      return (ref && ref.object && ref.object.sha) || null;
+    },
+
     /** Every open PR into one base branch. */
     async listOpenPRs(owner, repo, base) {
       const prs = [];
@@ -154,8 +161,8 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
         status: 'completed',
         conclusion,
         output: { title: title || '', summary: (summary || '').slice(0, 65000) },
-        // Left out when not given, so a PATCH keeps the value already stored.
-        ...(externalId ? { external_id: externalId } : {}),
+        // Left out when not given, so a PATCH keeps the value already stored. '' clears it.
+        ...(externalId !== undefined ? { external_id: externalId } : {}),
       };
       let existing = null;
       try {

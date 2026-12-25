@@ -10,8 +10,10 @@
  */
 
 const path = require('path');
+const { execFileSync } = require('child_process');
 const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
+const { buildCleanEnv } = require('./util/env');
 const { wrapCommand, resolveIsolation } = require('./isolation');
 const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
@@ -135,16 +137,32 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
  * `hard` gates the verdict by default; pass hard:false to run it as an ADVISORY backstop when
  * an authoritative external scanner (secrets.externalScan) is configured as the real gate.
  */
-function scanSecrets({ cwd, files, secretsCfg, hard = true }) {
+/**
+ * A reader for the files of one commit, straight from git's object store. No shell, so a file
+ * name is only ever a file name. An unreadable COMMIT throws: every file would be skipped and
+ * the scan would report clean.
+ */
+function blobReader(repoPath, sha) {
+  const git = (args) => execFileSync('git', args, {
+    cwd: repoPath, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 128 * 1024 * 1024,
+  });
+  git(['cat-file', '-e', `${sha}^{commit}`]);
+  return (filename) => git(['cat-file', 'blob', `${sha}:${filename}`]).toString('utf8');
+}
+
+function scanSecrets({ cwd, files, secretsCfg, hard = true, head }) {
   const fs = require('fs');
   const allow = (secretsCfg.allowFiles || []).map((g) => picomatch(g));
   const findings = [];
+  // `head` = { repoPath, sha }: read what the PR committed instead of the files on disk.
+  const read = head
+    ? blobReader(head.repoPath, head.sha)
+    : (filename) => fs.readFileSync(path.join(cwd, filename), 'utf8');
   for (const f of files) {
     if (f.status === 'removed') continue;
     if (allow.some((m) => m(f.filename))) continue;
-    const abs = path.join(cwd, f.filename);
     let text;
-    try { text = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    try { text = read(f.filename); } catch { continue; }
 
     // Vendor shapes: any match is high-signal, flag it.
     for (const p of STRONG_PATTERNS) {
@@ -186,7 +204,7 @@ function changedTestFiles(files, config) {
     .map((f) => f.filename);
 }
 
-async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll }) {
+async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
   const isolation = resolveIsolation(config);
@@ -217,9 +235,10 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   // ── Secrets FIRST, before a single line of PR code runs. ───────────────────────────────
-  // The sandbox worktree at this point IS the head commit, byte for byte — `git worktree
-  // add --detach <headSha>` just wrote it and nothing since has executed. Every later step
-  // (install, build, test, lint…) runs the PR's own scripts, and any of them can rewrite the
+  // Nothing from the PR has executed yet. In CI the worktree is the head MERGED with the base,
+  // so `secretsAtHead` reads the head commit's blobs instead: a file the base renamed would
+  // otherwise be missing at its PR path and skipped. Pre-flight's worktree is its head as is.
+  // Every later step (install, build, test, lint…) runs the PR's own scripts, and any of them can rewrite the
   // file the scan is about to read. Gathering this evidence last meant a PR could plant a
   // real key and `sed` it away in its own postinstall.
   //
@@ -229,6 +248,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   // that configuration was never sound. Note the external scan already ran with network
   // 'deny', so a fetch-on-demand `npx <scanner>` never worked in docker mode either.
   const secretsCfg = config.secrets || {};
+  const head = secretsAtHead ? { repoPath, sha: headSha } : undefined;
   const externalScan = (secretsCfg.externalScan || '').trim();
   if (externalScan) {
     results.push(await runCheck({
@@ -236,9 +256,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
       timeoutMs: t.testMs || 600000, isolation, network: 'deny',
     }));
     // Felix defers rather than double-gating (R4) — the external scanner is the gate.
-    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false }));
+    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));
   } else {
-    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg }));
+    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, head }));
   }
 
   // Install is the only step allowed network access (to fetch dependencies).

@@ -305,8 +305,10 @@ Each run also publishes a check called **Felix base**:
 | | |
 | --- | --- |
 | ✅ **Tested against** `develop @abc1234` | that is the version of `develop` Felix tested with |
-| ❌ **Conflicts with** `develop` | merge `develop` into the PR and push |
-| ❌ **Out of date** | `develop` has moved since. Re-run Felix before merging. |
+| ❌ **Conflicts with** `develop @abc1234` | merge `develop` into the PR and push |
+| ❌ **Out of date** | `develop` has moved, during the test or since. Re-run Felix before merging. |
+| ❌ **Could not reach** `develop` | Felix could not confirm against today's `develop`. Re-run it. |
+| ⏭️ **Not tested** | Felix skipped this PR (a draft, or docs only), and the title says why |
 
 The last one needs a second trigger, because a merge elsewhere does nothing to your PR by itself.
 Run the `base-sentinel` mode on every push to a base branch (the full version is in
@@ -331,8 +333,12 @@ jobs:
 
 It reads over the API only: no PR code, no install, no judge, no cost beyond a few seconds of CI.
 
-**If you gate on Felix, mark `Felix base` Required too.** Note that PRs Felix skips (drafts,
-docs-only changes) get no `Felix base` check, so a Required one stays pending on them.
+**One gap to know about:** a merge done with the workflow's own `GITHUB_TOKEN` (an auto-merge bot,
+for example) fires no `push` event, so `base-sentinel` does not see it. Merges by a person, or with
+a personal access token, do fire one.
+
+**If you gate on Felix, mark `Felix base` Required too.** A workflow that never starts (for
+example one excluded by `paths-ignore`) publishes no check, so a Required one stays pending.
 
 ## Configuration
 

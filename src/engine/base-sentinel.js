@@ -25,24 +25,66 @@ const CHECK_NAME = 'Felix base';
 const short = (sha) => String(sha || '').slice(0, 7);
 const foot = `\n\n<sub>Felix v${version} · base freshness check</sub>`;
 
+/** What "Felix base" says for each way a verify run can end. */
+function describe({ outcome, baseRef, testedBaseSha, movedTo, reason }) {
+  const at = testedBaseSha ? ` @${short(testedBaseSha)}` : '';
+  const named = `\`${baseRef}\``;
+  switch (outcome) {
+    case 'tested':
+      return {
+        conclusion: 'success',
+        title: `Tested against ${baseRef}${at}`,
+        summary: `## Felix — base ✅ **TESTED**\n\nFelix tested this PR merged with ${named} at \`${testedBaseSha}\`.`,
+      };
+    case 'moved':
+      return {
+        conclusion: 'failure',
+        title: `Out of date: ${baseRef} moved to ${short(movedTo)} while Felix was testing`,
+        summary: `## Felix — base ❌ **OUT OF DATE**\n\nFelix tested this PR against ${named} at \`${testedBaseSha}\`, `
+          + `and it is now at \`${movedTo}\`. **Re-run Felix before merging.**`,
+      };
+    case 'conflict':
+      return {
+        conclusion: 'failure',
+        title: `Conflicts with ${baseRef}${at}`,
+        summary: `## Felix — base ❌ **CONFLICT**\n\nThis PR does not merge cleanly with ${named}, so Felix ran none `
+          + `of its code. Merge ${named} into the PR, resolve the conflicts, and push.`,
+      };
+    case 'unavailable':
+      return {
+        conclusion: 'failure',
+        title: `Could not reach ${baseRef}${at}`,
+        summary: `## Felix — base ❌ **COULD NOT REACH**\n\nFelix could not confirm this PR against the current ${named}. `
+          + 'Re-run Felix before merging.',
+      };
+    case 'skipped':
+      return {
+        conclusion: 'neutral',
+        title: `Not tested: ${reason} (${baseRef}${at})`,
+        summary: `## Felix — base ⏭️ **NOT TESTED**\n\nFelix did not run this PR's code: ${reason}.`,
+      };
+    default:
+      throw new Error(`unknown "${CHECK_NAME}" outcome: ${outcome}`);
+  }
+}
+
 /**
- * The verify run's half: say what was tested, or that it conflicts. Best-effort, behind the same
- * guards as the verdict check.
+ * The verify run's half. Best-effort, behind the same guards as the verdict check.
+ *
+ * `external_id` is the SHA the sentinel compares against. A skipped run clears it, because a
+ * run that tested nothing has nothing to go out of date.
  */
-async function publishBaseCheck({ gh, owner, repo, headSha, baseRef, testedBaseSha, conflict = false, post, dryRun, env }) {
+async function publishBaseCheck({ gh, owner, repo, headSha, post, dryRun, env, ...what }) {
   if (!post || dryRun || env.FELIX_CHECK_RUN === 'false' || !headSha) return false;
   try {
+    const { conclusion, title, summary } = describe(what);
     await gh.createCheckRun(owner, repo, {
       headSha,
       name: CHECK_NAME,
-      conclusion: conflict ? 'failure' : 'success',
-      title: conflict ? `Conflicts with ${baseRef}` : `Tested against ${baseRef} @${short(testedBaseSha)}`,
-      summary: (conflict
-        ? `## Felix — base ❌ **CONFLICT**\n\nThis PR does not merge cleanly with \`${baseRef}\`, so Felix ran none `
-          + `of its code. Merge \`${baseRef}\` into the PR, resolve the conflicts, and push.`
-        : `## Felix — base ✅ **TESTED**\n\nFelix tested this PR merged with \`${baseRef}\` at \`${testedBaseSha}\`.`)
-        + foot,
-      externalId: testedBaseSha,
+      conclusion,
+      title,
+      summary: summary + foot,
+      externalId: what.outcome === 'skipped' ? '' : (what.testedBaseSha || ''),
     });
     return true;
   } catch (e) {
@@ -51,17 +93,14 @@ async function publishBaseCheck({ gh, owner, repo, headSha, baseRef, testedBaseS
   }
 }
 
-/** The pushed branch and its new tip, or null for anything that is not a branch update. */
+/** The pushed branch, or null for anything that is not a branch update. */
 function readPush(env) {
   const ref = String(env.GITHUB_REF || '');
   if (!ref.startsWith('refs/heads/')) return null;
   const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
   // A deleted branch arrives as an all-zero SHA.
   if (event.deleted || /^0+$/.test(String(event.after))) return null;
-  if (!/^[0-9a-f]{40,64}$/.test(String(event.after))) {
-    throw new Error('The event payload has no usable "after" SHA. base-sentinel must run on a push event.');
-  }
-  return { branch: ref.slice('refs/heads/'.length), tip: event.after };
+  return { branch: ref.slice('refs/heads/'.length) };
 }
 
 /**
@@ -83,8 +122,12 @@ async function runBaseSentinel(opts) {
     logger.info('not a branch update — nothing to check');
     return { branch: null, tip: null, open: 0, stale: [], errors: [] };
   }
-  const { branch, tip } = push;
+  const { branch } = push;
   const gh = createGitHub(env.GITHUB_TOKEN, opts.apiBase ? { apiBase: opts.apiBase } : {});
+  // The tip as it is NOW, not the event's: re-running an old push job must not fail PRs that
+  // were tested against something newer.
+  const tip = await gh.getBranchSha(owner, repo, branch);
+  if (!tip) throw new Error(`Could not read the tip of ${branch} (not found, or no access).`);
   const prs = await gh.listOpenPRs(owner, repo, branch);
 
   const stale = [];
@@ -93,8 +136,8 @@ async function runBaseSentinel(opts) {
     // One PR failing must not leave the rest unchecked.
     try {
       const run = await gh.getCheckRun(owner, repo, pr.head.sha, CHECK_NAME);
-      // No check means Felix never tested it, so there is nothing to expire.
-      if (!run || run.external_id === tip) continue;
+      // No check, or no tested SHA on it, means there is nothing to expire.
+      if (!run || !run.external_id || run.external_id === tip) continue;
       stale.push(pr.number);
       if (!post || dryRun) {
         logger.info(`dry-run — not publishing. #${pr.number} is out of date`);
