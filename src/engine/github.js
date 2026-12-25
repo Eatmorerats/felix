@@ -105,6 +105,33 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       return gh(`/repos/${owner}/${repo}/commits?per_page=${Math.min(perPage, 100)}${sha ? `&sha=${encodeURIComponent(sha)}` : ''}`);
     },
 
+    // ── Used only by the review desk (desk.js) ──────────────────────────────
+    // Unlike the calls above, a 404 here throws: for the desk it means the token cannot see the
+    // repo, and "no open PRs" would be a quiet lie.
+    async listAll(endpoint, pick = (x) => x) {
+      const all = [];
+      for (let page = 1; page <= 20; page++) {
+        const res = await gh(`${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+        if (res === null) throw new Error(`GitHub GET ${endpoint} → 404 (does the token cover this repo?)`);
+        const batch = pick(res);
+        all.push(...batch);
+        if (batch.length < 100) break;
+      }
+      return all;
+    },
+    listOpenPRs(owner, repo) { return this.listAll(`/repos/${owner}/${repo}/pulls?state=open`); },
+    listReviews(owner, repo, number) { return this.listAll(`/repos/${owner}/${repo}/pulls/${number}/reviews`); },
+    listComments(owner, repo, number) { return this.listAll(`/repos/${owner}/${repo}/issues/${number}/comments`); },
+    listCheckRuns(owner, repo, sha) {
+      return this.listAll(`/repos/${owner}/${repo}/commits/${sha}/check-runs?filter=latest`, (r) => r.check_runs);
+    },
+    createComment(owner, repo, number, body) {
+      return gh(`/repos/${owner}/${repo}/issues/${number}/comments`, { method: 'POST', body: { body } });
+    },
+    setStatus(owner, repo, sha, { context, state, description }) {
+      return gh(`/repos/${owner}/${repo}/statuses/${sha}`, { method: 'POST', body: { context, state, description } });
+    },
+
     /** Create or update the single Felix verdict comment on the PR. */
     async upsertComment(owner, repo, number, body) {
       const tagged = `${MARKER}\n${body}`;
