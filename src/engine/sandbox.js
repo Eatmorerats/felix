@@ -1,5 +1,5 @@
 /**
- * sandbox.js — check out the PR head into a disposable git worktree.
+ * sandbox.js — check out the PR head, merged with its base branch, into a disposable git worktree.
  *
  * Felix exercises the *actual PR code*, so it needs that commit on disk. We use
  * `git worktree` against the target repo clone: fast, shares the object store,
@@ -18,11 +18,15 @@ const { logger } = require('./util/logger');
  * @param {string} opts.repoPath   git clone of the *base* repo
  * @param {string} opts.headSha    commit SHA of the PR head
  * @param {number} opts.prNumber   PR number (used to fetch refs/pull/N/head)
+ * @param {string} opts.baseRef    base branch name; its tip at run time is merged into the head
  * @param {string} [opts.rootDir]  where to place worktrees (default: repoPath/.felix-worktrees)
  * @param {object} [opts.deps]     test seam: { run } — so the env handed to `git worktree add`
  *                                 is assertable at the CALL SITE, not just in buildCleanEnv
+ * @returns {{dir, cleanEnv, teardown, baseRef:string, testedBaseSha:string, baseAhead:boolean}}
+ * @throws with `baseProblem` set ('base_conflict' | 'base_unavailable') when the merged tree
+ *         cannot be built. No worktree is left behind, so no PR code can run.
  */
-async function createSandbox({ repoPath, headSha, prNumber, rootDir, deps = {} }) {
+async function createSandbox({ repoPath, headSha, prNumber, baseRef, rootDir, deps = {} }) {
   const runFn = deps.run || run;
   if (!fs.existsSync(path.join(repoPath, '.git'))) {
     throw new Error(`${repoPath} is not a git repository (no .git).`);
@@ -51,6 +55,26 @@ async function createSandbox({ repoPath, headSha, prNumber, rootDir, deps = {} }
   });
   await runFn(`git fetch --quiet origin ${headSha} || true`, { cwd: repoPath, env: process.env, timeoutMs: 120000 });
 
+  // The base branch AS IT IS NOW, not pr.base.sha: PRs merged since this one was opened are
+  // exactly what testing the head alone misses. A failure here is never a fallback to head-only,
+  // because that would report on a combination nobody built.
+  //
+  // The name goes into a shell string, so anything beyond ordinary branch characters is refused.
+  if (!/^[A-Za-z0-9._/@#+=,-]+$/.test(String(baseRef || ''))) {
+    throw baseError('base_unavailable', `The base branch name ${JSON.stringify(baseRef || '')} is missing or has characters Felix will not pass to git.`);
+  }
+  const localBase = `refs/felix/base-${prNumber}`;
+  const fetched = await runFn(`git fetch --quiet origin "+refs/heads/${baseRef}:${localBase}"`, {
+    cwd: repoPath, env: process.env, timeoutMs: 120000,
+  });
+  const parsed = fetched.code === 0
+    ? await runFn(`git rev-parse --verify "${localBase}^{commit}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 })
+    : fetched;
+  const testedBaseSha = String(parsed.stdout || '').trim();
+  if (parsed.code !== 0 || !testedBaseSha) {
+    throw baseError('base_unavailable', `Felix could not fetch the base branch "${baseRef}": ${String(parsed.combined || '').slice(-500)}`);
+  }
+
   // Remove a stale worktree at the same path, then add fresh. BOTH get the clean env: `add`
   // runs the repo's post-checkout hook (see util/env.js), and neither needs credentials.
   await runFn(`git worktree remove --force "${dir}" || true`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
@@ -62,17 +86,51 @@ async function createSandbox({ repoPath, headSha, prNumber, rootDir, deps = {} }
   }
   logger.debug(`sandbox at ${dir}`);
 
-  return {
-    dir,
-    cleanEnv,
-    async teardown() {
-      try {
-        await runFn(`git worktree remove --force "${dir}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
-      } catch (e) {
-        logger.warn(`sandbox teardown: ${e.message}`);
-      }
-    },
+  const teardown = async () => {
+    try {
+      await runFn(`git worktree remove --force "${dir}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
+    } catch (e) {
+      logger.warn(`sandbox teardown: ${e.message}`);
+    }
   };
+
+  // Merge the base tip into the head. Same clean env as `worktree add`, for the same reason
+  // (hooks), and hooksPath points at nothing so none runs at all. It is /dev/null rather than an
+  // empty folder because any folder near the worktree is one the PR could ship hooks in. The
+  // identity is fixed (a runner has none), and signing is off so a global setting cannot fail it.
+  const merge = await runFn(
+    'git -c core.hooksPath=/dev/null -c user.name=Felix -c user.email=felix@invalid -c commit.gpgsign=false '
+    + `merge --ff --no-edit ${testedBaseSha}`,
+    { cwd: dir, env: cleanEnv, timeoutMs: 120000 }
+  );
+  if (merge.code !== 0) {
+    // Unmerged paths are what tell a real conflict from git failing for some other reason
+    // (most often a shallow clone, which has no common ancestor to merge from).
+    const unmerged = await runFn('git diff --name-only --diff-filter=U', { cwd: dir, env: cleanEnv, timeoutMs: 60000 });
+    const conflicts = String(unmerged.stdout || '').trim().split('\n').filter(Boolean);
+    await runFn('git merge --abort', { cwd: dir, env: cleanEnv, timeoutMs: 60000 });
+    await teardown();
+    if (conflicts.length) {
+      throw baseError('base_conflict',
+        `This PR conflicts with its base branch "${baseRef}" (${conflicts.length} file(s)). `
+        + `Merge "${baseRef}" into the PR, resolve the conflicts, and push.`,
+        testedBaseSha);
+    }
+    throw baseError('base_unavailable',
+      `Felix could not merge the base branch "${baseRef}" into this PR. Check that the workflow checks out `
+      + `with fetch-depth: 0. git said: ${String(merge.combined || '').slice(-500)}`,
+      testedBaseSha);
+  }
+  // HEAD only moves when the base held commits the head did not.
+  const after = await runFn('git rev-parse HEAD', { cwd: dir, env: cleanEnv, timeoutMs: 60000 });
+  const baseAhead = String(after.stdout || '').trim() !== headSha;
+
+  return { dir, cleanEnv, teardown, baseRef, testedBaseSha, baseAhead };
+}
+
+/** An error index.js turns into INSUFFICIENT EVIDENCE rather than a crash. */
+function baseError(baseProblem, message, testedBaseSha) {
+  return Object.assign(new Error(message), { baseProblem, testedBaseSha });
 }
 
 /**

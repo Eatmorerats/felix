@@ -71,6 +71,26 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       return files;
     },
 
+    /** Every open PR into one base branch. */
+    async listOpenPRs(owner, repo, base) {
+      const prs = [];
+      for (let page = 1; page <= 30; page++) {
+        const batch = await gh(`/repos/${owner}/${repo}/pulls?state=open&base=${encodeURIComponent(base)}&per_page=100&page=${page}`);
+        // A 404 must not read as "no open PRs": that would leave every stale check green.
+        if (!batch) throw new Error(`Could not list pull requests for ${owner}/${repo} (not found, or no access).`);
+        prs.push(...batch);
+        if (batch.length < 100) break;
+      }
+      return prs;
+    },
+
+    /** The latest check run of one name on a commit, or null when there is none. */
+    async getCheckRun(owner, repo, sha, name) {
+      const list = await gh(`/repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100`);
+      if (!list) throw new Error(`Could not read check runs on ${String(sha).slice(0, 7)} (not found, or no access).`);
+      return (list.check_runs || []).find((r) => r.name === name) || null;
+    },
+
     getDiff(owner, repo, number) {
       return gh(`/repos/${owner}/${repo}/pulls/${number}`, { accept: 'application/vnd.github.v3.diff' });
     },
@@ -127,13 +147,15 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
      * name) instead of stacking duplicates — mirroring upsertComment. Needs
      * checks:write (which also grants the read used to find the prior run).
      */
-    async createCheckRun(owner, repo, { headSha, name = 'Felix verdict', conclusion, title, summary }) {
+    async createCheckRun(owner, repo, { headSha, name = 'Felix verdict', conclusion, title, summary, externalId }) {
       const payload = {
         name,
         head_sha: headSha,
         status: 'completed',
         conclusion,
         output: { title: title || '', summary: (summary || '').slice(0, 65000) },
+        // Left out when not given, so a PATCH keeps the value already stored.
+        ...(externalId ? { external_id: externalId } : {}),
       };
       let existing = null;
       try {

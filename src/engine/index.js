@@ -17,7 +17,8 @@ const { buildSpec, linkedIssueNumbers, criteriaCapChars } = require('./spec');
 const { promptBudgetTokens } = require('./budget');
 const { PROVIDERS } = require('./providers');
 const { createSandbox } = require('./sandbox');
-const { runTier1 } = require('./tier1');
+const { publishBaseCheck } = require('./base-sentinel');
+const tier1Engine = require('./tier1');
 const { resolveIsolation, assertJailCoherent, preflightDocker } = require('./isolation');
 const { buildDrivePlan } = require('./drive');
 const { run: execRun } = require('./util/exec');
@@ -165,12 +166,14 @@ async function publishRefusal({ gh, owner, repo, headSha, reason, post, dryRun, 
  * @param {boolean} [opts.dryRun] compute + print, never comment (default true)
  * @param {boolean} [opts.post]   post/update the PR comment
  * @param {object} [opts.env]     environment (default process.env)
+ * @param {object} [opts.deps]    test seam: { runTier1 }
  */
 async function run(opts) {
   const env = opts.env || process.env;
   const dryRun = opts.dryRun !== undefined ? opts.dryRun : env.FELIX_DRY_RUN !== 'false';
   const post = opts.post !== undefined ? opts.post : env.FELIX_POST_COMMENT === 'true';
   const repoPath = path.resolve(opts.repoPath || process.cwd());
+  const runTier1 = (opts.deps && opts.deps.runTier1) || tier1Engine.runTier1;
   const started = Date.now();
 
   const { owner, repo, number } = parseTarget(opts.target);
@@ -320,6 +323,8 @@ async function run(opts) {
   let tier1 = [];
   let installFailed = false;
   let tier3 = null;
+  // Set when the head could not be merged with the base tip. Nothing from the PR runs then.
+  let baseProblem = null;
   // Why the judge did/didn't produce a result — surfaced in the verdict so a
   // null tier3 is diagnosable ("key not set" vs "the OpenAI call failed").
   const judgeStatus = { configured: Boolean(env.OPENAI_API_KEY), error: null, attempted: false, fork: gate.fork };
@@ -333,7 +338,8 @@ async function run(opts) {
   armModuleLock();
 
   try {
-    sandbox = await createSandbox({ repoPath, headSha, prNumber: number });
+    sandbox = await createSandbox({ repoPath, headSha, prNumber: number, baseRef: pr.base.ref });
+    logger.info(`testing against ${pr.base.ref} @${sandbox.testedBaseSha.slice(0, 7)}${sandbox.baseAhead ? ' (merged in)' : ' (already in the PR)'}`);
     // Resolved, not joined: workdir is base-sourced now, but the sandbox is a worktree of PR
     // content, so the directory it names can be a symlink the PR planted. Throws on escape —
     // which lands in the finally below, tearing the sandbox down before anything ran.
@@ -385,19 +391,34 @@ async function run(opts) {
     } else {
       createJudge(env); // still enforce the cross-family guard even when skipping
     }
+  } catch (e) {
+    if (!e.baseProblem) throw e;
+    logger.warn(e.message);
+    baseProblem = { cause: e.baseProblem, message: e.message, testedBaseSha: e.testedBaseSha };
+    createJudge(env); // the guard holds on this path too
   } finally {
     if (sandbox) await sandbox.teardown();
   }
 
   // (8) Verdict.
   logger.step(8, 'composing verdict');
-  const verdictObj = compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger: gate, specDrift, attempts });
+  const verdictObj = compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger: gate, specDrift, attempts, baseProblem });
 
-  return finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
+  const result = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
     verdictObj, spec, tier1, tier3, diff, gating, labels, judgeStatus,
     // `attempted` is folded in so the comment can say "run k of N" counting THIS run, without
     // re-deriving from a judgeStatus the renderer would otherwise have to interpret.
     freezeState: { pinned, drift: specDrift, attempts, available: prior.available, attempted: judgeStatus.attempted } });
+
+  // The "Felix base" check: what this run was tested against. After finalize, so it is never
+  // published for a run that died part-way, and finalize's log-before-check order is untouched.
+  const publish = { gh, owner, repo, headSha, post, dryRun, env };
+  if (sandbox) {
+    await publishBaseCheck({ ...publish, baseRef: pr.base.ref, testedBaseSha: sandbox.testedBaseSha });
+  } else if (baseProblem && baseProblem.cause === 'base_conflict') {
+    await publishBaseCheck({ ...publish, baseRef: pr.base.ref, testedBaseSha: baseProblem.testedBaseSha, conflict: true });
+  }
+  return result;
 }
 
 async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env, verdictObj, spec, tier1, tier3, gating, labels, judgeStatus, freezeState }) {

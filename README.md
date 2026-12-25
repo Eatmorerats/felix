@@ -282,7 +282,7 @@ automatically (node/python/go/rust) or reads a `felix.config.json` at your root.
 A ready-to-copy template lives at [`examples/felix.yml`](./examples/felix.yml).
 Pin to a tag/SHA instead of `@main` for stability.
 
-**Action inputs:** `mode` (`verify` default / `spec-sentinel`), `judge-family` (`openai` default
+**Action inputs:** `mode` (`verify` default / `spec-sentinel` / `base-sentinel`), `judge-family` (`openai` default
 / `gemini`), `openai-api-key` **or** `gemini-api-key` (set the one matching `judge-family`),
 `github-token`, `judge-model`, `supabase-url`, `supabase-service-role-key`, `repo-path`, `post`,
 `node-version` — see [`action.yml`](./action.yml).
@@ -293,6 +293,46 @@ acceptance-criteria pin when the PR description is edited, without re-running th
 [the criteria freeze](#the-criteria-freeze-and-the-judge-attempt-cap).
 
 To run Felix on this repo's own PRs, add a `.github/workflows/felix.yml` — see [`examples/felix.yml`](examples/felix.yml).
+
+## The "Felix base" check: was this tested against today's code?
+
+Felix installs and tests your PR **merged with the base branch as it is at that moment**, not the
+PR on its own. If the two do not merge cleanly, the verdict is INSUFFICIENT EVIDENCE, none of the
+PR's code runs, and you are told to merge the base branch into the PR.
+
+Each run also publishes a check called **Felix base**:
+
+| | |
+| --- | --- |
+| ✅ **Tested against** `develop @abc1234` | that is the version of `develop` Felix tested with |
+| ❌ **Conflicts with** `develop` | merge `develop` into the PR and push |
+| ❌ **Out of date** | `develop` has moved since. Re-run Felix before merging. |
+
+The last one needs a second trigger, because a merge elsewhere does nothing to your PR by itself.
+Run the `base-sentinel` mode on every push to a base branch (the full version is in
+[`examples/felix.yml`](examples/felix.yml)):
+
+```yaml
+on:
+  push:
+    branches: [main]        # every branch your PRs target
+permissions:
+  contents: read
+  pull-requests: read
+  checks: write
+jobs:
+  base-sentinel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Eatmorerats/felix@v1
+        with:
+          mode: base-sentinel
+```
+
+It reads over the API only: no PR code, no install, no judge, no cost beyond a few seconds of CI.
+
+**If you gate on Felix, mark `Felix base` Required too.** Note that PRs Felix skips (drafts,
+docs-only changes) get no `Felix base` check, so a Required one stays pending on them.
 
 ## Configuration
 
@@ -356,6 +396,8 @@ the contributor fix it":
 | --- | --- | --- |
 | `install_failed` | ✅ yes — `"preinstall": "exit 1"` | 🔒 blocks |
 | `no_spec` | ✅ yes — and cheapest of all: write no acceptance criteria | 🔒 blocks |
+| `base_conflict` | ✅ yes — the PR does not merge with its base branch | 🔒 blocks |
+| `base_unavailable` | ⚠️ the base branch could not be fetched or merged (a shallow checkout does this) | 🔒 blocks |
 | `fork` | ✅ yes — *selectable*: open the PR from a fork and the judge is skipped | 🔒 blocks |
 | `judge_error` | ✅ yes — the judge call itself failed ([the cheapest levers are now closed up front](#the-acceptance-criteria-are-capped)) | 🔒 blocks |
 | `judge_unconfigured` | ❌ no — it is your own missing key | 🔓 exempt |

@@ -1343,6 +1343,8 @@ test('every compose() return carries a cause, and INSUFFICIENT causes are declar
     compose({ trigger: { draft: true } }),
     compose({ triage: { skipped: true } }),
     compose({ triage: {}, spec: realSpec, installFailed: true }),
+    compose({ triage: {}, spec: realSpec, baseProblem: { cause: CAUSES.BASE_CONFLICT, message: 'x' } }),
+    compose({ triage: {}, spec: realSpec, baseProblem: { cause: CAUSES.BASE_UNAVAILABLE, message: 'x' } }),
     compose({ triage: {}, spec: { hadRealSpec: false } }),
     compose({ triage: {}, spec: realSpec, tier1: goodTier1, tier3: { criteria: [{ text: 'x', met: false }] } }),
     compose({ triage: {}, spec: realSpec, tier1: goodTier1, tier3: null, judgeStatus: { fork: true } }),
@@ -1406,6 +1408,8 @@ test('the attribution table: four attacker-reachable causes and the residual blo
   const g = gatedInsufficient();
   const expected = {
     [CAUSES.INSTALL_FAILED]: true,
+    [CAUSES.BASE_CONFLICT]: true,
+    [CAUSES.BASE_UNAVAILABLE]: true,
     [CAUSES.NO_SPEC]: true,
     [CAUSES.FORK]: true,
     [CAUSES.JUDGE_ERROR]: true,
@@ -2999,9 +3003,9 @@ atest('CALL SITE — createSandbox hands `git worktree add` the clean env, and o
   const dir = tmpdir();
   fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
   const calls = [];
-  const fakeRun = async (cmd, opts) => { calls.push({ cmd, opts }); return { code: 0, combined: '' }; };
+  const fakeRun = async (cmd, opts) => { calls.push({ cmd, opts }); return { code: 0, stdout: 'abc12345', combined: '' }; };
 
-  return createSandbox({ repoPath: dir, headSha: 'abc12345', prNumber: 7, deps: { run: fakeRun } })
+  return createSandbox({ repoPath: dir, headSha: 'abc12345', prNumber: 7, baseRef: 'main', deps: { run: fakeRun } })
     .then((sandbox) => {
       const add = calls.find((c) => c.cmd.includes('worktree add'));
       assert.ok(add, 'the worktree add call must have gone through the seam');
@@ -5294,7 +5298,7 @@ test('action.yml: look up, then install, then run Felix; the install step holds 
   assert.match(lookup, /id: browser/);
   assert.match(lookup, /inputs\.mode != 'spec-sentinel'/);
   assert.deepStrictEqual(envKeys(lookup), ['GITHUB_TOKEN'], 'the lookup step gets only the token');
-  assert.match(install, /if: inputs\.mode != 'spec-sentinel' && steps\.browser\.outputs\.needed == 'true'/);
+  assert.match(install, /if: inputs\.mode != 'spec-sentinel' && inputs\.mode != 'base-sentinel' && steps\.browser\.outputs\.needed == 'true'/);
   assert.deepStrictEqual(envKeys(install), ['PLAYWRIGHT_BROWSERS_PATH'], 'the install step gets only where to put the browser');
   assert.ok(!/github-token|openai|gemini|supabase|secrets|GITHUB_TOKEN|API_KEY|SERVICE_ROLE/i.test(bare(install)), 'no token, key or secret near the install step');
   assert.match(bare(install), /scripts\/install-browser\.sh/);
@@ -5318,6 +5322,227 @@ test('install-browser.sh: pinned, scripts off, clean environment, a failure only
   assert.strictEqual(pkg.scripts['browser:install'], 'bash scripts/install-browser.sh');
   assert.ok(!('playwright' in (pkg.dependencies || {})) && !('playwright-core' in (pkg.dependencies || {})), 'no new runtime dependency');
   assert.ok(/^\.felix-browsers\/\s*$/m.test(fs.readFileSync(path.join(__dirname, '..', '.gitignore'), 'utf8')));
+});
+
+// ── Base freshness: the merged sandbox, the "Felix base" check, and the push sentinel ─────────
+
+const { execFileSync } = require('child_process');
+const { runBaseSentinel, publishBaseCheck, CHECK_NAME: BASE_CHECK } = require('../src/engine/base-sentinel');
+
+/**
+ * A bare "origin" and a clone of it. The PR branches off `develop`, THEN `develop` gains a commit,
+ * which is the case head-only testing misses. `conflict` makes both sides edit the same line.
+ */
+function baseFixture({ conflict = false } = {}) {
+  const root = tmpdir();
+  const origin = path.join(root, 'origin.git');
+  const work = path.join(root, 'work');
+  const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const commit = (file, text) => {
+    fs.writeFileSync(path.join(work, file), text);
+    git(work, 'add', '-A');
+    git(work, 'commit', '-q', '-m', file);
+    return git(work, 'rev-parse', 'HEAD');
+  };
+  git(root, 'init', '-q', '--bare', origin);
+  git(root, 'init', '-q', work);
+  git(work, 'checkout', '-q', '-b', 'develop');
+  git(work, 'remote', 'add', 'origin', origin);
+  fs.writeFileSync(path.join(work, 'package.json'), JSON.stringify({ name: 'f', version: '1.0.0', scripts: { test: 'true' } }));
+  commit('shared.txt', 'original\n');
+  git(work, 'push', '-q', 'origin', 'develop');
+  git(work, 'checkout', '-q', '-b', 'feature');
+  const headSha = commit(conflict ? 'shared.txt' : 'feature.txt', 'from the PR\n');
+  git(work, 'push', '-q', 'origin', 'feature:refs/pull/1/head');
+  git(work, 'checkout', '-q', 'develop');
+  const baseTip = commit(conflict ? 'shared.txt' : 'base-only.txt', 'from develop\n');
+  git(work, 'push', '-q', 'origin', 'develop');
+  // Left on the OLD base, so the new tip can only reach the sandbox through the run-time fetch.
+  git(work, 'reset', '-q', '--hard', 'HEAD~1');
+  git(work, 'update-ref', '-d', 'refs/remotes/origin/develop');
+  return { root, work, headSha, baseTip };
+}
+
+/** Drive the real run() against a fixture with GitHub stubbed. Records any Tier 1 call. */
+async function runOnFixture(fx, { baseRef = 'develop' } = {}) {
+  const restore = stubGitHubFor({ commands: { test: 'true' } }, {
+    body: '## Acceptance criteria\n- [ ] POST /api/x returns 201\n',
+    head: { sha: fx.headSha, repo: { fork: false, full_name: 'o/r' } },
+    base: { sha: 'basesha', ref: baseRef, repo: { full_name: 'o/r' } },
+  });
+  const tier1Calls = [];
+  const fakeTier1 = async (args) => {
+    tier1Calls.push({ sawBaseFile: fs.existsSync(path.join(args.cwd, 'base-only.txt')) });
+    return { results: [], installFailed: false };
+  };
+  try {
+    const result = await felixRun({ target: 'o/r#1', repoPath: fx.work, dryRun: false, post: true, env: { GITHUB_TOKEN: 't' }, deps: { runTier1: fakeTier1 } });
+    const checks = restore.calls.filter((c) => c.method === 'POST' && /\/check-runs$/.test(c.url)).map((c) => JSON.parse(c.body));
+    return { result, checks, tier1Calls };
+  } finally {
+    restore();
+    disarmModuleLock();
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+}
+
+atest('BASE (real git) — the sandbox holds a file that exists only on the newer base tip', async () => {
+  const fx = baseFixture();
+  const sandbox = await createSandbox({ repoPath: fx.work, headSha: fx.headSha, prNumber: 1, baseRef: 'develop' });
+  try {
+    assert.ok(fs.existsSync(path.join(sandbox.dir, 'base-only.txt')), 'the newer base commit was not merged in');
+    assert.ok(fs.existsSync(path.join(sandbox.dir, 'feature.txt')), 'the PR itself must still be there');
+    assert.strictEqual(sandbox.testedBaseSha, fx.baseTip);
+    assert.strictEqual(sandbox.baseRef, 'develop');
+    assert.strictEqual(sandbox.baseAhead, true);
+  } finally { await sandbox.teardown(); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+atest('BASE (real git) — a head that already contains the base is a no-op merge', async () => {
+  const fx = baseFixture();
+  execFileSync('git', ['push', '-q', '-f', 'origin', `${fx.headSha}:refs/heads/develop`], { cwd: fx.work, stdio: 'pipe' });
+  const sandbox = await createSandbox({ repoPath: fx.work, headSha: fx.headSha, prNumber: 1, baseRef: 'develop' });
+  try {
+    assert.strictEqual(sandbox.baseAhead, false);
+    assert.strictEqual(sandbox.testedBaseSha, fx.headSha);
+  } finally { await sandbox.teardown(); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+atest('BASE (real git) — a conflict is INSUFFICIENT EVIDENCE naming the base, and Tier 1 never runs', async () => {
+  const fx = baseFixture({ conflict: true });
+  const { result, checks, tier1Calls } = await runOnFixture(fx);
+  assert.strictEqual(result.verdict, VERDICTS.INSUFFICIENT);
+  assert.match(result.body, /conflicts with its base branch "develop"/);
+  assert.match(result.body, /Merge "develop" into the PR/);
+  assert.strictEqual(tier1Calls.length, 0, 'no install or test may run on a conflicting PR');
+  const base = checks.find((c) => c.name === BASE_CHECK);
+  assert.strictEqual(base.conclusion, 'failure');
+  assert.strictEqual(base.output.title, 'Conflicts with develop');
+  assert.strictEqual(base.external_id, fx.baseTip);
+  assert.ok(!RETRYABLE_CAUSES.includes(CAUSES.BASE_CONFLICT) && !RETRYABLE_CAUSES.includes(CAUSES.BASE_UNAVAILABLE));
+});
+
+atest('BASE — a failed base fetch is INSUFFICIENT EVIDENCE with its own cause, and no PR code runs', async () => {
+  const fx = baseFixture();
+  await assert.rejects(
+    () => createSandbox({ repoPath: fx.work, headSha: fx.headSha, prNumber: 1, baseRef: 'no-such-branch' }),
+    (e) => e.baseProblem === 'base_unavailable'
+  );
+  const { result, checks, tier1Calls } = await runOnFixture(fx, { baseRef: 'no-such-branch' });
+  assert.strictEqual(result.verdict, VERDICTS.INSUFFICIENT);
+  assert.match(result.body, /could not fetch the base branch "no-such-branch"/);
+  assert.strictEqual(tier1Calls.length, 0, 'a failed fetch must not fall back to testing the head alone');
+  assert.ok(!checks.some((c) => c.name === BASE_CHECK), 'nothing was tested, so nothing is claimed');
+});
+
+atest('BASE — a verify run tests the merged tree and publishes "Felix base" beside the verdict', async () => {
+  const fx = baseFixture();
+  const { checks, tier1Calls } = await runOnFixture(fx);
+  assert.deepStrictEqual(tier1Calls, [{ sawBaseFile: true }]);
+  const base = checks.find((c) => c.name === BASE_CHECK);
+  assert.strictEqual(base.conclusion, 'success');
+  assert.strictEqual(base.output.title, `Tested against develop @${fx.baseTip.slice(0, 7)}`);
+  assert.strictEqual(base.external_id, fx.baseTip);
+  assert.strictEqual(base.head_sha, fx.headSha);
+});
+
+atest('BASE CHECK — the helper writes "Felix base" with title and external_id, never "Felix verdict"', async () => {
+  const written = [];
+  const gh = { createCheckRun: async (o, r, p) => { written.push(p); } };
+  const args = { gh, owner: 'o', repo: 'r', headSha: 'h', baseRef: 'develop', testedBaseSha: 'abc1234def', post: true, dryRun: false, env: {} };
+  await publishBaseCheck(args);
+  await publishBaseCheck({ ...args, conflict: true });
+  assert.strictEqual(written[0].title, 'Tested against develop @abc1234');
+  assert.strictEqual(written[0].externalId, 'abc1234def');
+  assert.deepStrictEqual(written.map((p) => p.name), ['Felix base', 'Felix base']);
+  // The guards the verdict check has.
+  await publishBaseCheck({ ...args, dryRun: true });
+  await publishBaseCheck({ ...args, post: false });
+  await publishBaseCheck({ ...args, env: { FELIX_CHECK_RUN: 'false' } });
+  assert.strictEqual(written.length, 2);
+});
+
+const OLD_TIP = '1'.repeat(40);
+const NEW_TIP = 'def5678' + '0'.repeat(33);
+
+/** Run the sentinel on a push to develop. `tested` maps a head SHA to the base SHA on its check. */
+async function sentinelOn({ prs, tested, ref = 'refs/heads/develop', event = { after: NEW_TIP } }) {
+  const dir = tmpdir();
+  const eventPath = path.join(dir, 'event.json');
+  fs.writeFileSync(eventPath, JSON.stringify(event));
+  const prior = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(String(url));
+    const method = (init && init.method) || 'GET';
+    calls.push({ path: u.pathname + u.search, method, body: init && init.body && JSON.parse(init.body) });
+    let body = {};
+    const check = u.pathname.match(/\/commits\/([^/]+)\/check-runs$/);
+    if (/\/pulls$/.test(u.pathname)) {
+      const page = Number(u.searchParams.get('page'));
+      body = prs.slice((page - 1) * 100, page * 100);
+    } else if (check) {
+      const sha = check[1];
+      body = { check_runs: sha in tested ? [{ id: 9, name: 'Felix base', external_id: tested[sha] }] : [] };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body };
+  };
+  try {
+    const result = await runBaseSentinel({ repo: 'o/r', dryRun: false, post: true, env: { GITHUB_TOKEN: 't', GITHUB_REF: ref, GITHUB_EVENT_PATH: eventPath } });
+    return { result, calls, writes: calls.filter((c) => c.method !== 'GET') };
+  } finally { globalThis.fetch = prior; fs.rmSync(dir, { recursive: true, force: true }); }
+}
+const openPR = (n) => ({ number: n, head: { sha: `head${n}` } });
+
+atest('BASE SENTINEL — a stale PR gets a failing "Felix base"', async () => {
+  const { result, writes, calls } = await sentinelOn({ prs: [openPR(1)], tested: { head1: OLD_TIP } });
+  assert.deepStrictEqual(result.stale, [1]);
+  assert.strictEqual(writes.length, 1);
+  assert.strictEqual(writes[0].body.name, 'Felix base');
+  assert.strictEqual(writes[0].body.conclusion, 'failure');
+  assert.strictEqual(writes[0].body.output.title, 'Out of date: develop moved to def5678 since Felix tested this');
+  assert.match(writes[0].body.output.summary, /Re-run Felix before merging/);
+  assert.ok(!('external_id' in writes[0].body), 'the tested SHA must not be overwritten');
+  assert.match(calls[0].path, /state=open&base=develop/);
+});
+
+atest('BASE SENTINEL — an up-to-date PR is left alone', async () => {
+  const { result, writes } = await sentinelOn({ prs: [openPR(1)], tested: { head1: NEW_TIP } });
+  assert.deepStrictEqual(result.stale, []);
+  assert.strictEqual(writes.length, 0);
+});
+
+atest('BASE SENTINEL — a PR Felix never tested is left alone', async () => {
+  const { result, writes } = await sentinelOn({ prs: [openPR(1)], tested: {} });
+  assert.deepStrictEqual(result.stale, []);
+  assert.strictEqual(writes.length, 0);
+});
+
+atest('BASE SENTINEL — pagination reaches open PRs past the first 100', async () => {
+  const prs = Array.from({ length: 101 }, (_, i) => openPR(i + 1));
+  const { result, writes } = await sentinelOn({ prs, tested: { head101: OLD_TIP } });
+  assert.strictEqual(result.open, 101);
+  assert.deepStrictEqual(result.stale, [101]);
+  assert.strictEqual(writes.length, 1);
+});
+
+atest('BASE SENTINEL — a tag push or a deleted branch touches nothing', async () => {
+  for (const args of [{ ref: 'refs/tags/v1' }, { event: { after: '0'.repeat(40), deleted: true } }]) {
+    const { calls } = await sentinelOn({ prs: [openPR(1)], tested: { head1: OLD_TIP }, ...args });
+    assert.strictEqual(calls.length, 0);
+  }
+});
+
+test('BASE SENTINEL — action.yml runs only its own step in that mode, with no judge key', () => {
+  const y = fs.readFileSync(path.join(__dirname, '..', 'action.yml'), 'utf8').replace(/\r/g, '');
+  const steps = y.slice(y.indexOf('\nruns:')).split('\n    - name: ').slice(1);
+  for (const title of ['Check whether this repo turned on browser checks', 'Install a browser', 'Run Felix']) {
+    assert.match(steps.find((s) => s.startsWith(title)), /inputs\.mode != 'base-sentinel'/);
+  }
+  const own = steps.find((s) => s.startsWith('Flag PRs tested against an old base'));
+  assert.match(own, /if: inputs\.mode == 'base-sentinel'/);
+  assert.match(own, /node bin\/felix\.js base-sentinel/);
+  assert.ok(!/api-key|API_KEY|SUPABASE/.test(own));
 });
 
 // Run the deferred async tests (judge wire-contract) after the sync suite, then tally.

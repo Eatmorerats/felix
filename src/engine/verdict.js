@@ -21,6 +21,10 @@
  * contributor fix it":
  *
  *   install_failed            head-controlled. `"preinstall": "exit 1"`.
+ *   base_conflict             head-controlled. The PR does not merge with its base branch, so
+ *                             there is no tree to test.
+ *   base_unavailable          the base branch could not be fetched or merged. Blocks, because
+ *                             testing the head alone instead would be the silent fallback.
  *   no_spec                   head-controlled, and the cheapest of all: write no
  *                             acceptance criteria and there is nothing to verify.
  *   fork                      attacker-SELECTABLE. Not fixable by the contributor,
@@ -134,6 +138,8 @@ const CAUSES = {
   DRAFT: 'draft',
   NON_BEHAVIORAL: 'non_behavioral',
   INSTALL_FAILED: 'install_failed',
+  BASE_CONFLICT: 'base_conflict',
+  BASE_UNAVAILABLE: 'base_unavailable',
   NO_SPEC: 'no_spec',
   SPEC_TOO_LARGE: 'spec_too_large',
   SPEC_CHANGED: 'spec_changed',
@@ -150,6 +156,8 @@ const CAUSES = {
 /** The causes that can accompany INSUFFICIENT EVIDENCE — the set gating may exempt. */
 const INSUFFICIENT_CAUSES = Object.freeze([
   CAUSES.INSTALL_FAILED,
+  CAUSES.BASE_CONFLICT,
+  CAUSES.BASE_UNAVAILABLE,
   CAUSES.NO_SPEC,
   CAUSES.FORK,
   CAUSES.JUDGE_ERROR,
@@ -165,7 +173,7 @@ function notRunChecks(tier1) {
   return (tier1 || []).filter((c) => c.required && c.status !== 'pass' && c.status !== 'fail');
 }
 
-function compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger, specDrift, attempts }) {
+function compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger, specDrift, attempts, baseProblem }) {
   const required = [];
 
   // 0. Draft PRs are deferred until marked ready.
@@ -183,6 +191,15 @@ function compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigg
   const notRunLines = notRun.map((c) => `${c.name} must run, but ${c.detail}.`);
 
   // 2. Couldn't actually exercise the code, or no spec to verify against.
+  // No merged tree means nothing was installed or run, so this comes before everything else.
+  if (baseProblem) {
+    return {
+      verdict: VERDICTS.INSUFFICIENT,
+      cause: baseProblem.cause,
+      required_to_pass: [baseProblem.message],
+      reason: baseProblem.cause === CAUSES.BASE_CONFLICT ? 'conflicts with the base branch' : 'base branch unavailable',
+    };
+  }
   if (installFailed) {
     required.push('Fix install/build so the PR can be exercised.');
     return { verdict: VERDICTS.INSUFFICIENT, cause: CAUSES.INSTALL_FAILED, required_to_pass: required, reason: 'install/build failed' };

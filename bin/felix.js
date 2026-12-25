@@ -53,6 +53,7 @@ Usage:
   felix preflight [--judge] [--criteria <f>] [--base <ref>]     verify your WORKING TREE, no PR
   felix preflight --loop [--max-attempts N] [--reset-loop]      …as one counted attempt in a loop
   felix spec-sentinel <owner/repo#PR> [--post] [--json]         re-check the criteria pin only
+  felix base-sentinel <owner/repo> [--post] [--json]            on a push: flag PRs tested on an old base
   felix needs-browser <owner/repo#PR>                           does the base config ask for a browser?
   felix outcome <owner/repo#PR> <clean|defect>                  record a post-merge outcome
   felix scan-outcomes --repo <owner/repo> [--limit N]           auto-mark reverted PRs as defects
@@ -89,6 +90,26 @@ async function cmdSpecSentinel(args) {
   if (args.json) console.log(JSON.stringify(result, null, 2));
   else console.log(`\n${result.title}\n`);
   process.exit(result.conclusion === 'failure' ? 1 : 0);
+}
+
+/**
+ * felix base-sentinel <owner/repo> — on a push, expire "Felix base" on the PRs it went stale for.
+ *
+ * Exit 1 only when a PR could not be checked: that one may still show green, so the job must be
+ * red. Finding stale PRs is the job working.
+ */
+async function cmdBaseSentinel(args) {
+  const { runBaseSentinel } = require('../src/engine/base-sentinel');
+  if (!args._[1]) {
+    logger.err('usage: felix base-sentinel <owner/repo> [--post]');
+    process.exit(1);
+  }
+  const result = await runBaseSentinel({
+    repo: args._[1], dryRun: args.dryRun, post: args.post, env: process.env,
+  });
+  if (args.json) console.log(JSON.stringify(result, null, 2));
+  // Not process.exit(): see cmdNeedsBrowser.
+  process.exitCode = result.errors.length ? 1 : 0;
 }
 
 /**
@@ -208,11 +229,12 @@ async function main() {
   }
 
   // Subcommands (wrapped so a bad target reports cleanly, like the run path).
-  if (['outcome', 'metrics', 'scan-outcomes', 'spec-sentinel', 'preflight', 'needs-browser'].includes(args._[0])) {
+  if (['outcome', 'metrics', 'scan-outcomes', 'spec-sentinel', 'base-sentinel', 'preflight', 'needs-browser'].includes(args._[0])) {
     try {
       if (args._[0] === 'outcome') return await cmdOutcome(args);
       if (args._[0] === 'metrics') return await cmdMetrics(args);
       if (args._[0] === 'spec-sentinel') return await cmdSpecSentinel(args);
+      if (args._[0] === 'base-sentinel') return await cmdBaseSentinel(args);
       if (args._[0] === 'preflight') return await cmdPreflight(args);
       if (args._[0] === 'needs-browser') return await cmdNeedsBrowser(args);
       return await cmdScanOutcomes(args);
