@@ -160,6 +160,51 @@ test('two PRs in one run share the hourly count', async () => {
   await runDesk({ config: { repos: [R] }, stateFile: f, gh, now: NOW, live: true });
   assert.strictEqual(gh.sent.filter((s) => s[0] === 'comment').length, 4);
 });
+test('a sensitive PR is held, not waved through, when only one reviewer is allowed', () => {
+  const cfg = base({ repos: [{ name: R, reviewers: ['coderabbit'] }], sensitiveGlobs: ['**/payroll/**'] });
+  const reviews = [by('coderabbitai[bot]', { commit_id: SHA, state: 'COMMENTED', submitted_at: '2026-12-28T14:00:00Z' })];
+  const d = go({ cfg, reviews, files: [{ filename: 'src/payroll/tax.js' }] });
+  assert.strictEqual(d.action, 'hold'); assert.match(d.why, /need 2 reviewers/);
+});
+test('Felix still running past its limit is flagged, never skipped', () => {
+  const d = go({ age: 90, checks: [{ name: 'Felix verdict', status: 'in_progress', conclusion: null }] });
+  assert.strictEqual(d.action, 'hold'); assert.match(d.why, /still running/);
+});
+test('a review seen on a later PR counts before an earlier PR is given one', async () => {
+  const f = tmpState(); const NEW = 'c'.repeat(40);
+  const prs = [mkPR(), mkPR({ number: 2, created_at: '2026-12-28T12:00:00Z', head: { sha: NEW, repo: { full_name: R } } })];
+  saveState(f, { ...emptyState(), entries: spent('coderabbit', 3, 30), seen: { [`${R}#1`]: { sha: SHA, at: NOW - 20 * MIN } } });
+  const gh = fakeGh({ listOpenPRs: async () => prs, listReviews: async (o, n, num) => (num === 2
+    ? [by('coderabbitai[bot]', { commit_id: NEW, state: 'COMMENTED', submitted_at: new Date(NOW - 5 * MIN).toISOString() })] : []) });
+  await runDesk({ config: { repos: [R] }, stateFile: f, gh, now: NOW, live: true });
+  assert.ok(!gh.sent.some((s) => s[0] === 'comment'));
+});
+test('a dropped connection stays counted; a clear refusal does not', async () => {
+  for (const [err, want] of [[new Error('socket hang up'), 1], [Object.assign(new Error('no'), { status: 404 }), 0]]) {
+    const f = tmpState(); settled(f);
+    const gh = fakeGh({ createComment: async () => { throw err; } });
+    const r = await runDesk({ config: { repos: [R] }, stateFile: f, gh, now: NOW, live: true });
+    assert.strictEqual(usage(loadState(f), 'coderabbit', NOW).hour, want); assert.strictEqual(r.errors.length, 1);
+  }
+});
+test('a fresh lock blocks a second run; a dead one is replaced and released', async () => {
+  const f = tmpState(); settled(f); const lock = `${f}.lock`;
+  const go2 = () => runDesk({ config: { repos: [R] }, stateFile: f, gh: fakeGh(), now: NOW, live: true });
+  fs.writeFileSync(lock, 'other');
+  assert.ok((await go2()).skipped); assert.strictEqual(fs.readFileSync(lock, 'utf8'), 'other');
+  fs.utimesSync(lock, new Date(0), new Date(0));
+  assert.ok(!(await go2()).skipped); assert.ok(!fs.existsSync(lock));
+});
+test('desk writes throw on a 404 instead of reporting success', async () => {
+  const { createGitHub } = require('../src/engine/github');
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => ({ status: 404, ok: false, headers: { get: () => null } });
+  try {
+    const gh = createGitHub('t');
+    await assert.rejects(gh.createComment('o', 'r', 1, 'x'), /404/);
+    await assert.rejects(gh.setStatus('o', 'r', SHA, {}), /404/);
+  } finally { globalThis.fetch = real; }
+});
 test('one unreadable repo is reported and does not stop the others', async () => {
   const f = tmpState(); settled(f);
   const gh = fakeGh({ listOpenPRs: async (o, n) => { if (n === 'gone') throw new Error('404'); return [mkPR()]; } });
