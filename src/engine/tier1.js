@@ -229,10 +229,9 @@ function renamesSince(repoRoot, headSha) {
 }
 
 /**
- * Run the adopter's external scanner against the PR head as committed. In CI the sandbox is
- * merged with the base, which can move a PR file into a folder the scanner skips, so it gets a
- * throwaway worktree of the head alone. No hooks, no credentials. Failing to build it fails the
- * scan: this is the gate, so it cannot be skipped quietly.
+ * Run the adopter's external scanner against the PR head as committed, in a throwaway worktree
+ * of the head alone. No hooks, no credentials. Failing to build it fails the scan: this is the
+ * gate, so it cannot be skipped quietly.
  */
 async function externalScanAtHead(check, { repoPath, sha, workdir }) {
   const dir = path.join(repoPath, '.felix-worktrees', `scan-${String(sha).slice(0, 8)}`);
@@ -255,6 +254,30 @@ async function externalScanAtHead(check, { repoPath, sha, workdir }) {
   } finally {
     remove();
   }
+}
+
+/**
+ * In CI, scan BOTH trees and fail if either does. Each sees something the other cannot: the
+ * merged tree has the rules and allowlists the base has added since this branch was cut, and
+ * the head has the PR's files where the PR put them, before the base could move one into a
+ * folder the scanner skips.
+ */
+async function externalScanBoth(check, head) {
+  const merged = await runCheck(check);
+  const atHead = await externalScanAtHead(check, head);
+  const failed = [];
+  if (merged.status !== 'pass') failed.push(`merged tree: ${merged.detail}`);
+  if (atHead.status !== 'pass') {
+    // A scanner or rules file that exists only on the base fails here too, and looks the same.
+    failed.push(`PR-head tree: ${atHead.detail} (if the scanner or its rules are newer than this branch, `
+      + 'update the branch from the base)');
+  }
+  return {
+    ...merged,
+    status: failed.length ? 'fail' : 'pass',
+    detail: failed.length ? `failed in the ${failed.join('; and in the ')}` : 'passed in the merged and PR-head trees',
+    output: `[merged tree]\n${tail(merged.output, 1900)}\n[PR-head tree]\n${tail(atHead.output, 1900)}`,
+  };
 }
 
 async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
@@ -309,7 +332,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
       timeoutMs: t.testMs || 600000, isolation, network: 'deny',
     };
     results.push(head
-      ? await externalScanAtHead(check, { ...head, workdir: config.workdir })
+      ? await externalScanBoth(check, { ...head, workdir: config.workdir })
       : await runCheck(check));
     // Felix defers rather than double-gating (R4) — the external scanner is the gate.
     results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));

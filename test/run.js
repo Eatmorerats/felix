@@ -5391,7 +5391,7 @@ async function sandboxOn(fx, over = {}) {
 }
 
 /** Drive the real run() against a fixture with GitHub stubbed. Records any Tier 1 call. */
-async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], files, failBaseWrite, failAllBaseWrites, written = [] } = {}) {
+async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], files, failBaseWrite, failAllBaseWrites, written = [], attempted = [] } = {}) {
   const restore = stubGitHubFor({ commands: { test: 'true' } }, {
     body: '## Acceptance criteria\n- [ ] POST /api/x returns 201\n',
     head: { sha: fx.headSha, repo: { fork: false, full_name: 'o/r' } },
@@ -5401,16 +5401,26 @@ async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], file
   const stubbed = globalThis.fetch;
   let reads = 0;
   let baseWrites = 0;
+  // The "Felix base" run as GitHub would hold it, so a later write finds it and PATCHes.
+  let held = null;
   // What had been published by the time of each tip read.
   const publishedAtRead = [];
   globalThis.fetch = async (url, init) => {
     const reply = (body) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body });
-    const isBaseWrite = init && init.method === 'POST' && /\/check-runs$/.test(String(url)) && JSON.parse(init.body).name === BASE_CHECK;
+    const method = (init && init.method) || 'GET';
+    if (method === 'GET' && /check-runs\?check_name=Felix%20base/.test(String(url))) return reply({ check_runs: held ? [held] : [] });
+    const isBaseWrite = /\/check-runs(\/\d+)?$/.test(String(url)) && (method === 'POST' || method === 'PATCH') && JSON.parse(init.body).name === BASE_CHECK;
+    if (isBaseWrite) attempted.push(method);
     if (isBaseWrite && (++baseWrites === failBaseWrite || failAllBaseWrites)) {
       return { ok: false, status: 500, headers: { get: () => 'application/json' }, json: async () => ({ message: 'boom' }) };
     }
     // Every "Felix base" write that landed, kept even when the run goes on to throw.
-    if (isBaseWrite) written.push(JSON.parse(init.body));
+    if (isBaseWrite) {
+      const payload = JSON.parse(init.body);
+      written.push(payload);
+      held = { ...(method === 'PATCH' ? held : {}), ...payload, id: method === 'PATCH' ? held.id : 7 };
+      // Still handed to the stub below, which records it.
+    }
     if (files && /\/files/.test(String(url))) return reply(files);
     if (!/\/git\/ref\/heads\//.test(String(url))) return stubbed(url, init);
     publishedAtRead.push(baseWrites);
@@ -5424,8 +5434,8 @@ async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], file
   };
   try {
     const result = await felixRun({ target: 'o/r#1', repoPath: fx.work, dryRun: false, post: true, env: { GITHUB_TOKEN: 't' }, deps: { runTier1: fakeTier1 } });
-    const checks = restore.calls.filter((c) => c.method === 'POST' && /\/check-runs$/.test(c.url)).map((c) => JSON.parse(c.body));
-    return { result, checks, tier1Calls, publishedAtRead };
+    const checks = restore.calls.filter((c) => /^(POST|PATCH)$/.test(c.method) && /\/check-runs(\/\d+)?$/.test(c.url)).map((c) => JSON.parse(c.body));
+    return { result, checks, tier1Calls, publishedAtRead, attempted };
   } finally {
     restore();
     disarmModuleLock();
@@ -5547,10 +5557,13 @@ atest('BASE — a final write that fails leaves the check in_progress, never suc
   for (const tips of [(t) => [t], (t) => [t, 'def5678' + '0'.repeat(33)]]) {
     const fx = baseFixture();
     const written = [];
+    const attempted = [];
     await assert.rejects(
-      () => runOnFixture(fx, { tips: tips(fx.baseTip), failBaseWrite: 2, written }),
+      () => runOnFixture(fx, { tips: tips(fx.baseTip), failBaseWrite: 2, written, attempted }),
       /may be left pending or out of date/
     );
+    // The write that failed is the PATCH of the pending run, the path GitHub actually takes.
+    assert.deepStrictEqual(attempted, ['POST', 'PATCH']);
     assert.deepStrictEqual(written.map((c) => [c.status, c.conclusion, c.external_id]), [['in_progress', undefined, fx.baseTip]]);
     assert.strictEqual(written[0].output.title, `Checking against develop @${fx.baseTip.slice(0, 7)}`);
   }
@@ -5559,8 +5572,9 @@ atest('BASE — a final write that fails leaves the check in_progress, never suc
 atest('BASE — a base that moves right after the pass turns it into a failure, and throws if that cannot be written', async () => {
   const moved = 'def5678' + '0'.repeat(33);
   const fx = baseFixture();
-  const { checks, publishedAtRead } = await runOnFixture(fx, { tips: [fx.baseTip, fx.baseTip, moved] });
+  const { checks, publishedAtRead, attempted } = await runOnFixture(fx, { tips: [fx.baseTip, fx.baseTip, moved] });
   assert.deepStrictEqual(publishedAtRead, [0, 1, 2]);
+  assert.deepStrictEqual(attempted, ['POST', 'PATCH', 'PATCH']);
   assert.deepStrictEqual(checks.filter((c) => c.name === BASE_CHECK).map((c) => c.conclusion), [undefined, 'success', 'failure']);
   const again = baseFixture();
   await assert.rejects(() => runOnFixture(again, { tips: [again.baseTip, again.baseTip, moved], failBaseWrite: 3 }), /out of date/);
@@ -5590,8 +5604,14 @@ atest('CHECK RUNS — a running check is a new run with no conclusion, so it can
 });
 
 atest('BASE SENTINEL — an in_progress check on an old base is expired like any other', async () => {
-  const { result, writes } = await sentinelOn({ prs: [openPR(1)], tested: { head1: OLD_TIP }, status: 'in_progress' });
+  const served = [];
+  const { result, writes } = await sentinelOn({ prs: [openPR(1)], tested: { head1: OLD_TIP }, status: 'in_progress', served });
+  // What it was shown really was a running check carrying a SHA.
+  assert.ok(served.length && served.every((r) => r.status === 'in_progress' && r.external_id === OLD_TIP));
   assert.deepStrictEqual(result.stale, [1]);
+  assert.strictEqual(writes.length, 1);
+  assert.strictEqual(writes[0].method, 'PATCH');
+  assert.strictEqual(writes[0].body.external_id, OLD_TIP);
   assert.strictEqual(writes[0].body.status, 'completed');
   assert.strictEqual(writes[0].body.conclusion, 'failure');
 });
@@ -5724,7 +5744,7 @@ const OLD_TIP = '1'.repeat(40);
 const NEW_TIP = 'def5678' + '0'.repeat(33);
 
 /** Run the sentinel on a push to develop. `tested` maps a head SHA to the base SHA on its check. */
-async function sentinelOn({ prs, tested, ref = 'refs/heads/develop', event = { after: NEW_TIP }, tip = NEW_TIP, gone = [], status = 'completed' }) {
+async function sentinelOn({ prs, tested, ref = 'refs/heads/develop', event = { after: NEW_TIP }, tip = NEW_TIP, gone = [], status = 'completed', served = [] }) {
   const dir = tmpdir();
   const eventPath = path.join(dir, 'event.json');
   fs.writeFileSync(eventPath, JSON.stringify(event));
@@ -5750,6 +5770,7 @@ async function sentinelOn({ prs, tested, ref = 'refs/heads/develop', event = { a
       // An array answers successive reads in turn, for a write that lands between them.
       const value = Array.isArray(tested[sha]) ? tested[sha].shift() : tested[sha];
       body = { check_runs: sha in tested ? [{ id: 9, name: 'Felix base', status, external_id: value }] : [] };
+      served.push(...body.check_runs);
     }
     return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body };
   };
@@ -5838,6 +5859,77 @@ atest('BASE (real git) — the external scanner sees the PR head, not a tree whe
     assert.strictEqual(results.find((r) => r.name === 'secrets scan').hard, false, 'built-in stays advisory');
     assert.ok(!fs.readdirSync(path.join(fx.work, '.felix-worktrees')).some((d) => d.startsWith('scan-')), 'the scan worktree is removed');
   } finally { await sandbox.teardown(); fs.rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+/**
+ * A repo whose scanner AND rules live in the tree: `scan.js` reads patterns from `rules.txt` and
+ * never looks in `excluded/`. `pr` and `base` make each side's commit after they diverge.
+ */
+async function scanBothTrees({ pr, base, scannerOnBaseOnly = false }) {
+  const fx = baseFixture();
+  const write = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(fx.work, file)), { recursive: true });
+    fs.writeFileSync(path.join(fx.work, file), text);
+  };
+  const commit = () => {
+    fx.git(fx.work, 'add', '-A');
+    fx.git(fx.work, 'commit', '-q', '-m', 'c');
+    return fx.git(fx.work, 'rev-parse', 'HEAD');
+  };
+  const scanner = "const fs=require('fs');const rules=fs.readFileSync('rules.txt','utf8').split(/\\r?\\n/).filter(Boolean).map((r)=>new RegExp(r));"
+    + "const hit=fs.readdirSync('.').filter((f)=>!['.git','rules.txt','excluded'].includes(f)&&fs.statSync(f).isFile()&&rules.some((r)=>r.test(fs.readFileSync(f,'utf8'))));"
+    + "console.log('hits:'+hit.join(','));process.exit(hit.length?1:0);\n";
+  const addScanner = () => { write('scan.js', scanner); write('rules.txt', 'AKIA[0-9A-Z]{16}\n'); };
+  fx.git(fx.work, 'checkout', '-q', '-B', 'develop', fx.baseTip);
+  if (!scannerOnBaseOnly) addScanner();
+  write('old.js', Array.from({ length: 30 }, (_, i) => `const line${i} = ${i};\n`).join(''));
+  const shared = commit();
+  fx.git(fx.work, 'checkout', '-q', '-B', 'feature', shared);
+  pr(write);
+  const headSha = commit();
+  fx.git(fx.work, 'checkout', '-q', 'develop');
+  if (scannerOnBaseOnly) addScanner();
+  base(write, fx);
+  const { sandbox } = await sandboxOn(fx, { headSha, baseSha: commit() });
+  try {
+    const { results } = await runTier1({
+      cwd: sandbox.dir, repoRoot: sandbox.dir, env: sandbox.cleanEnv,
+      config: { commands: {}, secrets: { externalScan: 'node scan.js' } },
+      files: [], repoPath: fx.work, headSha, secretsAtHead: true,
+    });
+    return results.find((r) => r.name === 'secrets scan (external)');
+  } finally { await sandbox.teardown(); fs.rmSync(fx.root, { recursive: true, force: true }); }
+}
+
+atest('BASE (real git) — a rule the base added after branching still applies to the PR', async () => {
+  const row = await scanBothTrees({
+    pr: (write) => write('new.js', 'const t = "FORBIDDEN_WORD";\n'),
+    base: (write) => write('rules.txt', 'AKIA[0-9A-Z]{16}\nFORBIDDEN_WORD\n'),
+  });
+  assert.strictEqual(row.status, 'fail', row.output);
+  assert.match(row.detail, /^failed in the merged tree/);
+  assert.ok(!/PR-head tree/.test(row.detail), 'the old rules in the head tree do not see it');
+});
+
+atest('BASE (real git) — with in-repo rules, a file the base hid is still caught in the PR-head tree', async () => {
+  const hidden = await scanBothTrees({
+    pr: (write) => write('old.js', `${Array.from({ length: 30 }, (_, i) => `const line${i} = ${i};\n`).join('')}const k = '${FAKE_AWS_KEY}';\n`),
+    base: (write, fx) => {
+      fs.mkdirSync(path.join(fx.work, 'excluded'));
+      fx.git(fx.work, 'mv', 'old.js', 'excluded/old.js');
+    },
+  });
+  assert.strictEqual(hidden.status, 'fail', hidden.output);
+  assert.match(hidden.detail, /^failed in the PR-head tree/);
+});
+
+atest('BASE (real git) — both trees clean passes, and a scanner only on the base says what to do', async () => {
+  const clean = await scanBothTrees({ pr: (write) => write('new.js', 'ok\n'), base: (write) => write('other.js', 'ok\n') });
+  assert.strictEqual(clean.status, 'pass', clean.output);
+  assert.strictEqual(clean.detail, 'passed in the merged and PR-head trees');
+  const missing = await scanBothTrees({ pr: (write) => write('new.js', 'ok\n'), base: () => {}, scannerOnBaseOnly: true });
+  assert.strictEqual(missing.status, 'fail');
+  assert.match(missing.detail, /^failed in the PR-head tree.*update the branch from the base/);
 });
 
 atest('BASE (real git) — a tracked symlinked test with no target yet is not skipped as missing', async () => {

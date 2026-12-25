@@ -337,9 +337,11 @@ It reads over the API only: no PR code, no install, no judge, no cost beyond a f
 for example) fires no `push` event, so `base-sentinel` does not see it. Merges by a person, or with
 a personal access token, do fire one.
 
-One residual case: if the base moves in the instant after the final ✅ and the correction then fails
-to publish, only a red Felix job reports it, so if you rely on `Felix base`, do not set
-`continue-on-error` on that job.
+One residual case: the base can move at any point after Felix first reads its tip, and the verify
+run can then write ✅ over the failure `base-sentinel` had just set. Felix corrects that with another
+write; if the correction fails to publish, only a red Felix job reports it. So if you rely on
+`Felix base`, do not set `continue-on-error` on that job, and make the job a required check in your
+repo.
 
 **If you gate on Felix, mark `Felix base` Required too.** A workflow that never starts (for
 example one excluded by `paths-ignore`) publishes no check, so a Required one stays pending.
