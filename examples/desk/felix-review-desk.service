@@ -1,0 +1,10 @@
+[Unit]
+Description=Felix review desk: picks one AI reviewer per open PR (watch only until --live is added)
+
+[Service]
+Type=oneshot
+User=ec2-user
+WorkingDirectory=/home/ec2-user/felix
+EnvironmentFile=/home/ec2-user/.config/felix-desk/env
+ExecStart=/usr/local/bin/node bin/felix.js desk --config /home/ec2-user/.config/felix-desk/desk.config.json --state /home/ec2-user/.local/state/felix-desk/ledger.json --out /mnt/c/BUILDS/_ops
+TimeoutStartSec=10min
