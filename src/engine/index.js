@@ -438,17 +438,27 @@ async function run(opts) {
   // The "Felix base" check: what this run was tested against. After finalize, so it is never
   // published for a run that died part-way, and finalize's log-before-check order is untouched.
   if (sandbox) {
-    // A run takes minutes and the base can move under it. Publish FIRST, then read the tip: a
-    // push before the read is caught here, and one after it finds a check for the sentinel to
-    // expire. Read first and a push in between is seen by neither.
+    // A run takes minutes and the base can move under it, so a pass is never written until the
+    // tip has been read AFTER the tested SHA is on the PR: a push before that read is caught
+    // here, and one after it finds a check for the sentinel to expire. If a later write fails,
+    // the check stays in_progress, which is not a pass. This matters because the example
+    // workflow sets continue-on-error, so a thrown error alone blocks nothing.
     const tested = sandbox.testedBaseSha;
-    await publishBaseCheck({ ...baseCheck, outcome: 'tested', testedBaseSha: tested });
+    const check = { ...baseCheck, testedBaseSha: tested };
+    const announced = await publishBaseCheck({ ...check, outcome: 'checking' });
     const now = await liveBaseSha();
-    // No answer is not a pass: without the tip, "still current" cannot be claimed.
-    if (now !== tested) {
-      await publishBaseCheck({
-        ...baseCheck, outcome: now ? 'moved' : 'unavailable', testedBaseSha: tested, movedTo: now, mustPublish: true,
-      });
+    // No answer is not a pass: without the tip, "still current" cannot be claimed. A write
+    // only has to land when there is a pending check to settle; a fork's read-only token
+    // publishes nothing and must not crash the run.
+    const outcome = !now ? 'unavailable' : now !== tested ? 'moved' : 'tested';
+    const written = await publishBaseCheck({ ...check, outcome, movedTo: now, mustPublish: announced });
+    if (written && outcome === 'tested') {
+      // Once more: the sentinel may have expired the pending check just before the pass
+      // overwrote it.
+      const after = await liveBaseSha();
+      if (after !== tested) {
+        await publishBaseCheck({ ...check, outcome: after ? 'moved' : 'unavailable', movedTo: after, mustPublish: true });
+      }
     }
   } else if (baseProblem) {
     await publishBaseCheck({

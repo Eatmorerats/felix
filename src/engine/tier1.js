@@ -15,6 +15,7 @@ const { execFileSync } = require('child_process');
 const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
 const { buildCleanEnv } = require('./util/env');
+const { resolveWorkdir } = require('./config');
 const { wrapCommand, resolveIsolation } = require('./isolation');
 const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
@@ -227,6 +228,35 @@ function renamesSince(repoRoot, headSha) {
   return moved;
 }
 
+/**
+ * Run the adopter's external scanner against the PR head as committed. In CI the sandbox is
+ * merged with the base, which can move a PR file into a folder the scanner skips, so it gets a
+ * throwaway worktree of the head alone. No hooks, no credentials. Failing to build it fails the
+ * scan: this is the gate, so it cannot be skipped quietly.
+ */
+async function externalScanAtHead(check, { repoPath, sha, workdir }) {
+  const dir = path.join(repoPath, '.felix-worktrees', `scan-${String(sha).slice(0, 8)}`);
+  const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd: repoPath, env: buildCleanEnv(), stdio: 'pipe',
+  });
+  const remove = () => {
+    try { git('worktree', 'remove', '--force', dir); } catch { /* none to remove */ }
+  };
+  try {
+    remove();
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    git('worktree', 'add', '--detach', '--force', dir, sha);
+    return await runCheck({ ...check, cwd: resolveWorkdir(dir, workdir) });
+  } catch (e) {
+    return {
+      name: check.name, tier: 1, status: 'fail', hard: check.hard,
+      detail: `could not scan the PR head: ${e.message}`, output: '',
+    };
+  } finally {
+    remove();
+  }
+}
+
 async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
@@ -274,10 +304,13 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   const head = secretsAtHead ? { repoPath, sha: headSha } : undefined;
   const externalScan = (secretsCfg.externalScan || '').trim();
   if (externalScan) {
-    results.push(await runCheck({
+    const check = {
       name: 'secrets scan (external)', hard: true, cmd: externalScan, cwd, env,
       timeoutMs: t.testMs || 600000, isolation, network: 'deny',
-    }));
+    };
+    results.push(head
+      ? await externalScanAtHead(check, { ...head, workdir: config.workdir })
+      : await runCheck(check));
     // Felix defers rather than double-gating (R4) — the external scanner is the gate.
     results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));
   } else {
@@ -287,7 +320,17 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   // Where each targeted test file is in THIS tree: the newer base may have renamed it, and the
   // API still names it by its PR path. Resolved now, before any PR code can touch the repo.
   const changed = changedTestFiles(files, config).slice(0, 10);
-  const inTree = (file) => fs.existsSync(path.join(scanRoot, file));
+  // "Is it there" is asked of the committed tree, not the disk: a tracked symlink whose target
+  // install or preTest generates does not exist on disk yet.
+  const inTree = (file) => {
+    try {
+      return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'ls-tree', '--name-only', '-z', 'HEAD', '--', file], {
+        cwd: scanRoot, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'],
+      }).length > 0;
+    } catch {
+      return true; // no tree to ask (not a repo): run it, as before
+    }
+  };
   const moved = changed.every(inTree) ? new Map() : renamesSince(scanRoot, headSha);
   const targets = changed.map((file) => ({ file, at: inTree(file) ? file : moved.get(file) }));
 

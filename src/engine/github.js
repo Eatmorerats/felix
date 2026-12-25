@@ -19,6 +19,11 @@ function parseTarget(target) {
   return { owner: m[1], repo: m[2], number: Number(m[3]) };
 }
 
+/** The newest check run of one name in a list response. Ids only grow. */
+function latestNamed(list, name) {
+  return ((list && list.check_runs) || []).filter((r) => r.name === name).sort((a, b) => b.id - a.id)[0];
+}
+
 function createGitHub(token, { apiBase = API_BASE } = {}) {
   if (!token) throw new Error('GITHUB_TOKEN is required.');
 
@@ -96,7 +101,7 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
     async getCheckRun(owner, repo, sha, name) {
       const list = await gh(`/repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100`);
       if (!list) throw new Error(`Could not read check runs on ${String(sha).slice(0, 7)} (not found, or no access).`);
-      return (list.check_runs || []).find((r) => r.name === name) || null;
+      return latestNamed(list, name) || null;
     },
 
     getDiff(owner, repo, number) {
@@ -159,16 +164,18 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       const payload = {
         name,
         head_sha: headSha,
-        status: 'completed',
-        conclusion,
+        // No conclusion means still running, which a Required check treats as not passed.
+        ...(conclusion ? { status: 'completed', conclusion } : { status: 'in_progress' }),
         output: { title: title || '', summary: (summary || '').slice(0, 65000) },
         // Left out when not given, so a PATCH keeps the value already stored.
         ...(externalId ? { external_id: externalId } : {}),
       };
       let existing = null;
-      try {
+      // A running check is always a NEW one: patching a completed run back to in_progress is
+      // not something to rely on to take its green away.
+      if (conclusion) try {
         const list = await gh(`/repos/${owner}/${repo}/commits/${headSha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100`);
-        existing = list && list.check_runs && list.check_runs.find((r) => r.name === name);
+        existing = latestNamed(list, name);
       } catch (e) {
         logger.debug(`check-run lookup failed, will create: ${e.message}`);
       }
