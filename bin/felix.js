@@ -40,6 +40,10 @@ function parseArgs(argv) {
     else if (a === '--repo') args.repo = argv[++i];
     else if (a === '--criteria') args.criteria = argv[++i];
     else if (a === '--base') args.base = argv[++i];
+    else if (a === '--config') args.config = argv[++i];
+    else if (a === '--state') args.state = argv[++i];
+    else if (a === '--out') args.out = argv[++i];
+    else if (a === '--live') args.live = true;
     else if (a === '-h' || a === '--help') args.help = true;
     else args._.push(a);
   }
@@ -57,6 +61,7 @@ Usage:
   felix outcome <owner/repo#PR> <clean|defect>                  record a post-merge outcome
   felix scan-outcomes --repo <owner/repo> [--limit N]           auto-mark reverted PRs as defects
   felix metrics [--repo <owner/repo>] [--json]                  print calibration metrics
+  felix desk --config <f> --state <f> [--out <dir>] [--live]    share AI reviewers across repos
 
 Examples:
   felix owner/repo#42 --post --repo-path .
@@ -150,6 +155,29 @@ async function cmdPreflight(args) {
     : result.verdict === 'INSUFFICIENT EVIDENCE' ? 2 : 0);
 }
 
+/**
+ * felix desk — pick the next outside AI reviewer for every open PR, once. See docs/review-desk.md.
+ *
+ * Reads DESK_GITHUB_TOKEN and nothing else: a separate name so this personal token can never be
+ * picked up by accident in a CI job that also runs pull request code.
+ */
+async function cmdDesk(args) {
+  const { runDesk, formatDesk, writeReport } = require('../src/engine/desk');
+  const { createGitHub } = require('../src/engine/github');
+  if (!args.config || !args.state) throw new Error('usage: felix desk --config <file> --state <file> [--out <dir>] [--live]');
+  if (process.env.GITHUB_ACTIONS === 'true') throw new Error('the review desk must not run in GitHub Actions; run it on a private machine');
+  if (!process.env.DESK_GITHUB_TOKEN) throw new Error('DESK_GITHUB_TOKEN is required.');
+  const result = await runDesk({
+    config: JSON.parse(require('fs').readFileSync(args.config, 'utf8')),
+    stateFile: args.state,
+    live: args.live === true,
+    gh: createGitHub(process.env.DESK_GITHUB_TOKEN),
+  });
+  if (args.out) writeReport(args.out, result);
+  console.log(args.json ? JSON.stringify(result, null, 2) : formatDesk(result));
+  process.exitCode = result.errors.length ? 3 : 0;
+}
+
 /** felix outcome <target> <clean|defect> */
 async function cmdOutcome(args) {
   const { recordOutcome } = require('../src/engine/log');
@@ -208,13 +236,14 @@ async function main() {
   }
 
   // Subcommands (wrapped so a bad target reports cleanly, like the run path).
-  if (['outcome', 'metrics', 'scan-outcomes', 'spec-sentinel', 'preflight', 'needs-browser'].includes(args._[0])) {
+  if (['outcome', 'metrics', 'scan-outcomes', 'spec-sentinel', 'preflight', 'needs-browser', 'desk'].includes(args._[0])) {
     try {
       if (args._[0] === 'outcome') return await cmdOutcome(args);
       if (args._[0] === 'metrics') return await cmdMetrics(args);
       if (args._[0] === 'spec-sentinel') return await cmdSpecSentinel(args);
       if (args._[0] === 'preflight') return await cmdPreflight(args);
       if (args._[0] === 'needs-browser') return await cmdNeedsBrowser(args);
+      if (args._[0] === 'desk') return await cmdDesk(args);
       return await cmdScanOutcomes(args);
     } catch (e) {
       logger.err(e.message);
