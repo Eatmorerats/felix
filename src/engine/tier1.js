@@ -208,7 +208,7 @@ function changedTestFiles(files, config) {
 
 /**
  * Where the base branch moved files to: old path -> new path between the PR head and HEAD (the
- * merge). Empty when that cannot be read.
+ * merge). Null when that cannot be read.
  */
 function renamesSince(repoRoot, headSha) {
   const moved = new Map();
@@ -224,8 +224,34 @@ function renamesSince(repoRoot, headSha) {
     }
   } catch (e) {
     logger.warn(`could not list renames since the PR head: ${e.message}`);
+    return null;
   }
   return moved;
+}
+
+/**
+ * Why the scan cannot be trusted because of where the merge put the PR's files, or ''. A file the
+ * base moved may now sit where today's scanner rules do not look, and the head tree has only the
+ * old rules, so neither scan settles it. Anything unknowable counts as moved.
+ */
+function relocationProblem(repoRoot, headSha, files) {
+  const update = "secrets can't be checked under today's rules at the PR's paths — update the branch from the base and re-run";
+  const moved = renamesSince(repoRoot, headSha);
+  let tree;
+  try {
+    tree = new Set(execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'ls-tree', '-r', '--name-only', '-z', 'HEAD'], {
+      cwd: repoRoot, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024,
+    }).toString('utf8').split('\0'));
+  } catch (e) {
+    logger.warn(`could not list the merged tree: ${e.message}`);
+  }
+  if (!moved || !tree) return `could not tell whether the base moved files this PR changed; ${update}`;
+  const gone = files
+    .filter((f) => f.status !== 'removed' && (moved.has(f.filename) || !tree.has(f.filename)))
+    .map((f) => `${f.filename} -> ${moved.get(f.filename) || 'not in the merged tree'}`);
+  if (!gone.length) return '';
+  const more = gone.length > 5 ? `, and ${gone.length - 5} more` : '';
+  return `the base moved files this PR changed (${gone.slice(0, 5).join(', ')}${more}); ${update}`;
 }
 
 /**
@@ -262,7 +288,9 @@ async function externalScanAtHead(check, { repoPath, sha, workdir }) {
  * the head has the PR's files where the PR put them, before the base could move one into a
  * folder the scanner skips.
  */
-async function externalScanBoth(check, head) {
+async function externalScanBoth(check, head, { repoRoot, files }) {
+  // Asked before either scan runs, since a scanner can execute files from the tree it is in.
+  const relocated = relocationProblem(repoRoot, head.sha, files);
   const merged = await runCheck(check);
   const atHead = await externalScanAtHead(check, head);
   const failed = [];
@@ -274,8 +302,9 @@ async function externalScanBoth(check, head) {
   }
   return {
     ...merged,
-    status: failed.length ? 'fail' : 'pass',
-    detail: failed.length ? `failed in the ${failed.join('; and in the ')}` : 'passed in the merged and PR-head trees',
+    status: failed.length || relocated ? 'fail' : 'pass',
+    detail: [failed.length ? `failed in the ${failed.join('; and in the ')}` : '', relocated].filter(Boolean).join('; ')
+      || 'passed in the merged and PR-head trees',
     output: `[merged tree]\n${tail(merged.output, 1900)}\n[PR-head tree]\n${tail(atHead.output, 1900)}`,
   };
 }
@@ -332,7 +361,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
       timeoutMs: t.testMs || 600000, isolation, network: 'deny',
     };
     results.push(head
-      ? await externalScanBoth(check, { ...head, workdir: config.workdir })
+      ? await externalScanBoth(check, { ...head, workdir: config.workdir }, { repoRoot: scanRoot, files: filesAll || files })
       : await runCheck(check));
     // Felix defers rather than double-gating (R4) — the external scanner is the gate.
     results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));
@@ -354,7 +383,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
       return true; // no tree to ask (not a repo): run it, as before
     }
   };
-  const moved = changed.every(inTree) ? new Map() : renamesSince(scanRoot, headSha);
+  const moved = changed.every(inTree) ? new Map() : renamesSince(scanRoot, headSha) || new Map();
   const targets = changed.map((file) => ({ file, at: inTree(file) ? file : moved.get(file) }));
 
   // Install is the only step allowed network access (to fetch dependencies).

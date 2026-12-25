@@ -5890,12 +5890,13 @@ async function scanBothTrees({ pr, base, scannerOnBaseOnly = false }) {
   fx.git(fx.work, 'checkout', '-q', 'develop');
   if (scannerOnBaseOnly) addScanner();
   base(write, fx);
+  const files = fx.git(fx.work, 'diff', '--name-only', shared, headSha).split('\n').map((filename) => ({ filename, status: 'modified' }));
   const { sandbox } = await sandboxOn(fx, { headSha, baseSha: commit() });
   try {
     const { results } = await runTier1({
       cwd: sandbox.dir, repoRoot: sandbox.dir, env: sandbox.cleanEnv,
       config: { commands: {}, secrets: { externalScan: 'node scan.js' } },
-      files: [], repoPath: fx.work, headSha, secretsAtHead: true,
+      files, repoPath: fx.work, headSha, secretsAtHead: true,
     });
     return results.find((r) => r.name === 'secrets scan (external)');
   } finally { await sandbox.teardown(); fs.rmSync(fx.root, { recursive: true, force: true }); }
@@ -5930,6 +5931,53 @@ atest('BASE (real git) — both trees clean passes, and a scanner only on the ba
   const missing = await scanBothTrees({ pr: (write) => write('new.js', 'ok\n'), base: () => {}, scannerOnBaseOnly: true });
   assert.strictEqual(missing.status, 'fail');
   assert.match(missing.detail, /^failed in the PR-head tree.*update the branch from the base/);
+});
+
+const MOVED = /^the base moved files this PR changed \(old\.js -> excluded\/old\.js\); secrets can't be checked under today's rules/;
+const oldPlus = (line) => `${Array.from({ length: 30 }, (_, i) => `const line${i} = ${i};\n`).join('')}${line}\n`;
+const exclude = (fx) => {
+  fs.mkdirSync(path.join(fx.work, 'excluded'));
+  fx.git(fx.work, 'mv', 'old.js', 'excluded/old.js');
+};
+
+atest('BASE (real git) — a new rule plus a move into a skipped folder fails closed, though both scans pass', async () => {
+  const row = await scanBothTrees({
+    pr: (write) => write('old.js', oldPlus('const t = "FORBIDDEN_WORD";')),
+    base: (write, fx) => {
+      exclude(fx);
+      write('rules.txt', 'AKIA[0-9A-Z]{16}\nFORBIDDEN_WORD\n');
+    },
+  });
+  assert.strictEqual(row.status, 'fail', row.output);
+  assert.match(row.output, /hits:\s*\n\[PR-head tree\]\s*\nhits:\s*$/, 'the reproduction: neither scan sees it');
+  assert.match(row.detail, MOVED);
+  assert.match(row.detail, /update the branch from the base and re-run$/);
+});
+
+atest('BASE (real git) — the base moving a file the PR did not change leaves the scan as it was', async () => {
+  const row = await scanBothTrees({ pr: (write) => write('new.js', 'ok\n'), base: (write, fx) => exclude(fx) });
+  assert.strictEqual(row.status, 'pass', row.detail);
+  assert.strictEqual(row.detail, 'passed in the merged and PR-head trees');
+});
+
+atest('BASE (real git) — a changed file the merged tree lacks, or an unreadable tree, fails closed', async () => {
+  const fx = baseFixture();
+  const plain = tmpdir();
+  const { sandbox } = await sandboxOn(fx);
+  const scan = async (repoRoot, filename) => (await runTier1({
+    cwd: repoRoot, repoRoot, env: sandbox.cleanEnv,
+    config: { commands: {}, secrets: { externalScan: 'node -e "process.exit(0)"' } },
+    files: [], filesAll: [{ filename, status: 'modified' }], repoPath: fx.work, headSha: fx.headSha, secretsAtHead: true,
+  })).results.find((r) => r.name === 'secrets scan (external)');
+  try {
+    assert.match((await scan(sandbox.dir, 'vanished.js')).detail, /vanished\.js -> not in the merged tree/);
+    const unknown = await scan(plain, 'feature.txt');
+    assert.strictEqual(unknown.status, 'fail');
+    assert.match(unknown.detail, /^could not tell whether the base moved files/);
+  } finally {
+    await sandbox.teardown();
+    for (const dir of [fx.root, plain]) fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 atest('BASE (real git) — a tracked symlinked test with no target yet is not skipped as missing', async () => {
