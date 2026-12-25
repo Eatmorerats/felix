@@ -40,14 +40,14 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       const remaining = res.headers.get('x-ratelimit-remaining');
       if (remaining === '0') {
         const reset = new Date(Number(res.headers.get('x-ratelimit-reset')) * 1000);
-        throw new Error(`GitHub rate limited; resets at ${reset.toISOString()}`);
+        throw Object.assign(new Error(`GitHub rate limited; resets at ${reset.toISOString()}`), { status: 403 });
       }
     }
     const isJSON = (res.headers.get('content-type') || '').includes('json');
     const payload = isJSON ? await res.json() : await res.text();
     if (!res.ok) {
       const msg = isJSON && payload && payload.message ? payload.message : String(payload).slice(0, 200);
-      throw new Error(`GitHub ${method} ${endpoint} → ${res.status}: ${msg}`);
+      throw Object.assign(new Error(`GitHub ${method} ${endpoint} → ${res.status}: ${msg}`), { status: res.status });
     }
     return payload;
   }
@@ -125,11 +125,16 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
     listCheckRuns(owner, repo, sha) {
       return this.listAll(`/repos/${owner}/${repo}/commits/${sha}/check-runs?filter=latest`, (r) => r.check_runs);
     },
+    async postStrict(endpoint, body) {
+      const res = await gh(endpoint, { method: 'POST', body });
+      if (res === null) throw Object.assign(new Error(`GitHub POST ${endpoint} → 404`), { status: 404 });
+      return res;
+    },
     createComment(owner, repo, number, body) {
-      return gh(`/repos/${owner}/${repo}/issues/${number}/comments`, { method: 'POST', body: { body } });
+      return this.postStrict(`/repos/${owner}/${repo}/issues/${number}/comments`, { body });
     },
     setStatus(owner, repo, sha, { context, state, description }) {
-      return gh(`/repos/${owner}/${repo}/statuses/${sha}`, { method: 'POST', body: { context, state, description } });
+      return this.postStrict(`/repos/${owner}/${repo}/statuses/${sha}`, { context, state, description });
     },
 
     /** Create or update the single Felix verdict comment on the PR. */

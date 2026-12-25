@@ -173,6 +173,34 @@ function readOutcome(reviewer, { sha, reviews, comments, since }) {
   return null;
 }
 
+/**
+ * Bring the ledger up to date with what reviewers did on one PR's latest commit.
+ * Safe to repeat. Returns the reviewers who have finished.
+ */
+function settle({ cfg, state, repo, pr, reviews, comments, now }) {
+  const sha = pr.head.sha;
+  const key = `${repo.name}#${pr.number}`;
+  const onSha = state.entries.filter((e) => e.key === key && e.sha === sha);
+  const reviewedBy = [];
+  for (const [name, reviewer] of Object.entries(cfg.reviewers)) {
+    const asked = onSha.filter((e) => e.reviewer === name).pop();
+    // Already settled, or rehearsed in watch mode, where the answer is assumed.
+    if (asked && asked.status === 'done') { reviewedBy.push(name); continue; }
+    const got = readOutcome(reviewer, { sha, reviews, comments, since: asked ? asked.at : null });
+    if (got && got.status === 'done') {
+      reviewedBy.push(name);
+      if (asked) asked.status = 'done';
+      else state.entries.push({ key, sha, reviewer: name, at: got.at, status: 'done', observed: true });
+    } else if (got && asked && asked.status === 'requested') {
+      asked.status = 'limited';
+      state.cooldowns[name] = now + reviewer.cooldownMinutes * MIN;
+    } else if (asked && asked.status === 'requested' && now - asked.at > cfg.answerMinutes * MIN) {
+      asked.status = 'no_answer';
+    }
+  }
+  return reviewedBy;
+}
+
 // ── Deciding ────────────────────────────────────────────────────────────────
 
 /**
@@ -195,33 +223,19 @@ function decide({ cfg, state, repo, pr, files, checks, reviews, comments, now })
   const skip = picomatch(repo.skipGlobs || cfg.skipGlobs, { dot: true });
   if (names.every((n) => skip(n))) return out('none', 'documents only');
 
-  // Settle the books first: what has each reviewer done on this commit?
+  const reviewedBy = settle({ cfg, state, repo, pr, reviews, comments, now });
   const ledger = state.entries.filter((e) => e.key === key);
   const onSha = ledger.filter((e) => e.sha === sha);
-  const reviewedBy = [];
-  for (const [name, reviewer] of Object.entries(cfg.reviewers)) {
-    const asked = onSha.filter((e) => e.reviewer === name).pop();
-    // Already settled, or rehearsed in watch mode, where the answer is assumed.
-    if (asked && asked.status === 'done') { reviewedBy.push(name); continue; }
-    const got = readOutcome(reviewer, { sha, reviews, comments, since: asked ? asked.at : null });
-    if (got && got.status === 'done') {
-      reviewedBy.push(name);
-      if (asked) asked.status = 'done';
-      else state.entries.push({ key, sha, reviewer: name, at: got.at, status: 'done', observed: true });
-    } else if (got && asked && asked.status === 'requested') {
-      asked.status = 'limited';
-      state.cooldowns[name] = now + reviewer.cooldownMinutes * MIN;
-    } else if (asked && asked.status === 'requested' && now - asked.at > cfg.answerMinutes * MIN) {
-      asked.status = 'no_answer';
-    }
-  }
 
   const sensitive = names.some((n) => picomatch(repo.sensitiveGlobs || cfg.sensitiveGlobs, { dot: true })(n));
   const reachable = cfg.order.filter((n) => !repo.reviewers || repo.reviewers.includes(n)).length;
-  const need = sensitive ? Math.min(cfg.sensitiveReviewers, reachable) : 1;
+  const need = sensitive ? cfg.sensitiveReviewers : 1;
   const done = (action, why, extra = {}) => out(action, why, { reviewedBy, sensitive, need, ...extra });
   if (reviewedBy.length >= need) return done('done', `reviewed by ${reviewedBy.join(' and ')}`);
 
+  if (reachable < need) {
+    return done('hold', `sensitive files need ${need} reviewers but this repo allows only ${reachable}`);
+  }
   const pending = onSha.find((e) => e.status === 'requested');
   if (pending) return done('wait', `waiting for ${pending.reviewer} to answer`);
   if (age < cfg.settleMinutes * MIN) return done('wait', 'new commit, letting pushes settle');
@@ -232,6 +246,7 @@ function decide({ cfg, state, repo, pr, files, checks, reviews, comments, now })
     const felix = checks.find((c) => c.name === felixName);
     if (!felix || felix.status !== 'completed') {
       if (age < cfg.felixGraceMinutes * MIN) return done('wait', 'waiting for Felix to finish');
+      if (felix) return done('hold', 'Felix is still running after its time limit');
       felixNote = ' (Felix never reported)';
     }
   }
@@ -260,17 +275,47 @@ function decide({ cfg, state, repo, pr, files, checks, reviews, comments, now })
 
 // ── Running ─────────────────────────────────────────────────────────────────
 
-/** One run at a time. A lock older than 30 minutes belongs to a run that died. */
-function takeLock(file, now) {
+function createOnly(file, text) {
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, String(process.pid), { flag: 'wx' });
+    fs.writeFileSync(file, text, { flag: 'wx' });
+    return true;
   } catch (e) {
-    if (e.code !== 'EEXIST') throw e;
-    if (now - fs.statSync(file).mtimeMs < 30 * MIN) return false;
-    fs.writeFileSync(file, String(process.pid)); // left behind by a run that died
+    if (e.code === 'EEXIST') return false;
+    throw e;
   }
-  return true;
+}
+
+/**
+ * One run at a time. Returns a token to release with, or null if another run holds the lock.
+ * A lock older than 30 minutes belongs to a run that died. Replacing it happens under a second
+ * lock and re-checks the age, so two runs cannot both take over the same dead one.
+ */
+function takeLock(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const token = `${process.pid}-${Date.now()}-${Math.random()}`;
+  if (createOnly(file, token)) return token;
+  const guard = `${file}.recover`;
+  if (!createOnly(guard, token)) return null;
+  try {
+    const age = Date.now() - fs.statSync(file).mtimeMs;
+    if (age < 30 * MIN) return null;
+    logger.warn('desk: replacing a lock left by a run that died');
+    fs.rmSync(file, { force: true });
+    return createOnly(file, token) ? token : null;
+  } catch (e) {
+    if (e.code === 'ENOENT') return null; // released just now; the next run will take it
+    throw e;
+  } finally {
+    fs.rmSync(guard, { force: true });
+  }
+}
+
+function releaseLock(file, token) {
+  try {
+    if (fs.readFileSync(file, 'utf8') === token) fs.rmSync(file, { force: true });
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
 }
 
 async function runDesk({ config, stateFile, live = false, gh, now = Date.now() }) {
@@ -278,7 +323,8 @@ async function runDesk({ config, stateFile, live = false, gh, now = Date.now() }
   // Watch mode keeps its own ledger, so rehearsed requests never count as real ones.
   const file = live ? stateFile : stateFile.replace(/(\.json)?$/, '.watch.json');
   const lock = `${file}.lock`;
-  if (!takeLock(lock, now)) return { live, skipped: 'another run is in progress', rows: [], errors: [] };
+  const token = takeLock(lock);
+  if (!token) return { live, skipped: 'another run is in progress', rows: [], errors: [] };
   try {
     const state = loadState(file);
     const rows = [];
@@ -305,6 +351,10 @@ async function runDesk({ config, stateFile, live = false, gh, now = Date.now() }
     // Sensitive work first, then oldest first, so scarce reviews go where they matter.
     work.sort((a, b) => a.rank - b.rank || Date.parse(a.pr.created_at) - Date.parse(b.pr.created_at));
 
+    // Count every review that already happened before spending any, so a review seen on the last PR
+    // is not missed when the first one is allocated.
+    for (const w of work) settle({ cfg, state, now, ...w });
+
     for (const w of work) {
       const d = decide({ cfg, state, now, ...w });
       const key = `${w.repo.name}#${w.pr.number}`;
@@ -318,7 +368,9 @@ async function runDesk({ config, stateFile, live = false, gh, now = Date.now() }
           try {
             await gh.createComment(w.owner, w.name, w.pr.number, cfg.reviewers[d.reviewer].trigger);
           } catch (e) {
-            entry.status = 'failed';
+            // Only a clear refusal from GitHub (4xx) proves nothing was posted. After a dropped
+            // connection the comment may be there, so it stays counted until an answer or the deadline.
+            if (e.status >= 400 && e.status < 500) entry.status = 'failed';
             errors.push(`${key}: could not ask ${d.reviewer}: ${e.message}`);
           }
         }
@@ -351,7 +403,7 @@ async function runDesk({ config, stateFile, live = false, gh, now = Date.now() }
     }]));
     return { live, at: new Date(now).toISOString(), rows, counts, errors };
   } finally {
-    fs.rmSync(lock, { force: true });
+    releaseLock(lock, token);
   }
 }
 
