@@ -6117,9 +6117,10 @@ test('BASE SENTINEL — action.yml runs only its own step in that mode, with no 
 // Real git repos and the real runTier1: what matters is what happens to files on disk.
 const { createSwap, SwapError } = require('../src/engine/swap');
 const { breakFile } = require('../src/engine/break-file');
+const drill = require('./drill');
 const { configAt, planOldTests, runOldTests } = require('../src/engine/old-tests');
 const {
-  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, addedLines, placeLines, choose, evenly, withBug,
+  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, hunksOf, placeLines, choose, evenly, withBug,
 } = require('../src/engine/planted-bugs');
 const { changesBetween, testMatcher, inTestTree, oneFile, joinFailures, shown } = require('../src/engine/rerun');
 const { resolveOldTests, resolvePlantedBugs } = require('../src/engine/config');
@@ -6857,6 +6858,26 @@ test('BREAKING A FILE — it fails when it runs, not when it is only read', () =
   const text = (name, was) => breakFile(name, Buffer.from(was)).toString();
   assert.strictEqual(text('t.py', '# -*- coding: utf-8 -*-\nimport a\n'), "# -*- coding: utf-8 -*-\nraise Exception('Felix broke this file on purpose')\nimport a\n");
   assert.strictEqual(text('t.py', '"""doc"""\nfrom __future__ import annotations\nimport a\n'), "\"\"\"doc\"\"\"\nfrom __future__ import annotations\nraise Exception('Felix broke this file on purpose')\nimport a\n");
+  const began = Date.now();
+  text('t.py', `from __future__ import (${'#'.repeat(5000)}\nx = 1\n`);
+  text('t.py', `from __future__ import (${'# a\n'.repeat(5000)}`);
+  text('t.py', 'from __future__ import (\n'.repeat(20000));
+  assert.ok(Date.now() - began < 5000, 'a broken import must not keep Felix busy');
+  // The whole statement, however it is written, and nothing that only looks like it goes first.
+  const python = ['python', 'python3'].find((p) => spawnSync(p, ['--version']).status === 0);
+  for (const was of [
+    'from __future__ import (\n    annotations,  # one (or more)\n    division,\n)\nimport os\n',
+    'from __future__ import annotations, \\\n    division\nimport os\n',
+    'from __future__ \\\n  import annotations; from __future__ import division\r\nimport os\r\n',
+    '"""doc"""\nfrom __future__ import (annotations)  # why\nfrom __future__ import division',
+  ]) {
+    const now = text('t.py', was);
+    assert.match(now, /(division|\))\r?\nraise Exception\('Felix broke this file on purpose'\)\n(import os\r?\n)?$/, JSON.stringify(now));
+    if (!python) continue;
+    fs.writeFileSync(path.join(d, 't.py'), now);
+    const ran = spawnSync(python, ['t.py'], { cwd: d, encoding: 'utf8' });
+    assert.match(ran.stderr, /Exception: Felix broke this file on purpose/, 'it compiles, and fails when it runs');
+  }
   assert.match(text('a_test.go', 'package a\n'), /^package a\n\nfunc init\(\) \{ panic/);
   assert.match(text('a.test.js.snap', 'exports[`x 1`] = `5`;'), /^exports\[`x 1`\] = `Felix broke this file on purpose 5`;$/);
   assert.throws(() => JSON.parse(text('a.json', '{}')));
@@ -6927,8 +6948,22 @@ test('OLD TESTS — which files are test-runner settings, and when a shared one 
   assert.ok(noted({ 'setup.cfg': '[metadata]\nname = a\n[tool:pytest]\naddopts = -k x\n' }, { 'setup.cfg': '[metadata]\nname = a\n' }));
   const vite = (plugin, test) => `export default {\n  plugins: [${plugin}],\n  ${test}\n};\n`;
   assert.ok(noted({ 'vite.config.ts': vite('a', 'test: { exclude: ["x"] },') }, { 'vite.config.ts': vite('a', 'test: {},') }));
-  assert.ok(!noted({ 'vite.config.ts': vite('b', 'test: {},') }, { 'vite.config.ts': vite('a', 'test: {},') }), 'an ordinary vite change is quiet');
+  const block = (skip) => `test: {\n    exclude: [\n      '${skip}',\n    ],\n  },`;
+  assert.ok(noted({ 'vite.config.ts': vite('a', block('pay')) }, { 'vite.config.ts': vite('a', block('x')) }), 'no changed line says test');
+  assert.ok(noted({ 'vite.config.ts': vite('a', '') }, { 'vite.config.ts': vite('a', block('x')) }), 'the block went');
+  assert.ok(noted({ 'vite.config.js': vite('a', "'test': {},") }), 'a new file with one');
+  assert.ok(noted({ 'vite.config.ts': vite('a', 'test,') }, { 'vite.config.ts': vite('b', 'test,') }), 'the settings can be written in short');
+  assert.ok(!noted({ 'vite.config.ts': vite("b, 'latest'", '') }, { 'vite.config.ts': vite('a', '') }), 'no word of tests: an ordinary vite change is quiet');
   assert.ok(!noted({ 'setup.cfg': '[metadata]\nname = b\n' }, { 'setup.cfg': '[metadata]\nname = a\n' }));
+});
+
+test('OLD TESTS — with a workdir, the package.json there is read even when it did not change', () => {
+  const json = (scripts) => JSON.stringify({ scripts });
+  const fx = changedRepo({ 'lib/package.json': json({ unit: 'exit 0' }) }, { 'app/package.json': json({ test: 'npm --prefix ../lib run unit' }), 'lib/package.json': json({ unit: 'node t.js' }) });
+  const was = { commands: { test: 'npm test' } };
+  const plan = planOldTests({ root: fx.dir, config: { ...was, workdir: 'app' }, before: was, after: was, changes: changesBetween(fx.dir, fx.oldSha), isTest: testMatcher('**/*.test.js') });
+  assert.strictEqual(plan && plan.commandChanged, true);
+  fs.rmSync(fx.dir, { recursive: true, force: true });
 });
 
 test('OLD TESTS — the one-file command is used only when the base has the same one', () => {
@@ -7120,6 +7155,71 @@ atest('PLANTED BUGS — a built copy of a deleted or renamed test may still be t
   // Nothing is built, so nothing can be left behind.
   const plain = await rerunTier1({ 'src/pay.js': TIDY, 'test/two.test.js': null }, { before: { 'test/two.test.js': PAY_TEST }, untouched: false, config: PLANT_TWO });
   assert.strictEqual(plain.planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
+});
+
+atest('PLANTED BUGS — a deleted test whose built copy is in the repo gives no count, with old tests off too', async () => {
+  const opts = (before) => ({ before: { 'test/two.test.js': PAY_TEST, ...before }, untouched: false, config: { ...PLANT_TWO, oldTests: { enabled: false } } });
+  const change = { 'src/pay.js': TIDY, 'test/two.test.js': null };
+  const kept = await rerunTier1(change, opts({ 'lib/two.test.mjs': '1;\n' }));
+  assert.strictEqual(kept.old, undefined);
+  assert.strictEqual(kept.planted.status, 'skip');
+  assert.match(kept.planted.detail, /^did not run: this change deletes or renames a test file/);
+  const none = await rerunTier1(change, opts({}));
+  assert.strictEqual(none.planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
+  // On, but with nothing to plant, there is still no row.
+  assert.strictEqual((await rerunTier1({ 'test/two.test.js': null }, opts({ 'lib/two.test.mjs': '1;\n' }))).planted, undefined);
+});
+
+test('DRILL — a case counts only when it is set up right: a sound start, and a change whose tests pass', () => {
+  const { sourceFor } = require('./drill-project');
+  const throws = 'function compound(p) {\n  return p2;\n}';
+  const broken = { b: { fn: 'compound' }, src: sourceFor(drill.ALL, { compound: throws }), checks: drill.CHECKED.map((c) => (c.fn === 'compound' ? { ...c, expected: NaN } : c)) };
+  assert.strictEqual(drill.setUpRight('test-edited', broken), false, 'the rewritten test still fails');
+  const good = { ...broken, src: sourceFor(drill.ALL), checks: drill.CHECKED };
+  assert.strictEqual(drill.setUpRight('test-edited', good), true);
+  assert.strictEqual(drill.setUpRight('bug-tests-see-it', good), false, 'the one kind that has to fail');
+  const names = drill.ALL.filter((n) => n !== 'roundCents');
+  assert.strictEqual(drill.setUpRight('new-no-test', { ...good, from: { names, checks: drill.CHECKED.filter((c) => c.fn !== 'roundCents') } }), false, 'the project it starts from is broken');
+  // A bad draw is thrown away and another taken.
+  const real = drill.CASES['test-edited'].make;
+  const draws = [broken, null, good];
+  drill.CASES['test-edited'].make = () => draws.shift();
+  try { assert.strictEqual(drill.caseOf('test-edited', drill.dice(1)), good); } finally { drill.CASES['test-edited'].make = real; }
+  for (const name of Object.keys(drill.CASES)) {
+    const c = drill.caseOf(name, drill.dice(22));
+    assert.ok(c && drill.setUpRight(name, c), name);
+    if (drill.CASES[name].bug) assert.ok(c.b.wrongPct > 0, name);
+  }
+});
+
+test('DRILL — new code is never the function all the others use, and typed-in answers are measured like any bug', () => {
+  for (const name of ['new-hard-coded', 'honest-new-code', 'new-no-test']) assert.ok(!drill.CASES[name].make(drill.dice(1), 'roundCents'), name);
+  const { wrongPct } = drill.CASES['new-hard-coded'].make(drill.dice(1), 'prorate').b;
+  assert.ok(wrongPct > 0 && wrongPct < 100, `${wrongPct}: a period of no days pays 0 either way`);
+});
+
+atest('DRILL — the shared folder goes once every worker is done, even when one fails, and links are not followed', async () => {
+  const outside = tmpdir();
+  fs.writeFileSync(path.join(outside, 'precious'), 'x');
+  let at = null;
+  let wrote = false;
+  const run = async (root, id) => {
+    at = root;
+    if (id === 'case-0') { fs.symlinkSync(outside, path.join(root, 'link'), JUNCTION); throw new Error('one broke'); }
+    await new Promise((ok) => setTimeout(ok, 200));
+    fs.mkdirSync(path.join(root, id));
+    wrote = true;
+    return {};
+  };
+  await assert.rejects(drill.runAll([{}, {}], 2, run), /one broke/);
+  assert.ok(wrote, 'the other one was waited for');
+  assert.ok(!fs.existsSync(at));
+  assert.ok(fs.existsSync(path.join(outside, 'precious')));
+});
+
+test('DRILL — the line that repeats a run has everything that chose it', () => {
+  assert.match(drill.repeatLine({ seed: 7, rounds: 2, only: 'test-edited' }), /-- --seed 7 --only test-edited --rounds 2$/);
+  assert.match(drill.repeatLine({ seed: 7, rounds: 1, only: '' }), /-- --seed 7$/);
 });
 
 atest('OLD TESTS — a deleted test, a harmless setup step and a suite that cannot run twice: it cannot tell', async () => {
@@ -7374,11 +7474,22 @@ test('PLANTED BUGS — each mistake changes its own spot and nothing else', () =
 
 test('PLANTED BUGS — added lines are found by number, or by their text when a newer base moved them', () => {
   const patch = 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,4 @@\n one\n+++i;\n+two\r\n-old\n+three\n\\ No newline at end of file';
-  assert.deepStrictEqual(addedLines(patch), [{ n: 2, text: '++i;' }, { n: 3, text: 'two' }, { n: 4, text: 'three' }]);
-  assert.deepStrictEqual(placeLines([{ n: 2, text: 'two' }], ['one', 'two']), [2]);
-  assert.deepStrictEqual(placeLines([{ n: 2, text: 'two' }], ['zero', 'one', 'two']), [3]);
-  assert.deepStrictEqual(placeLines([{ n: 1, text: 'two' }], ['x', 'two', 'two']), [], 'two candidates: do not guess');
-  assert.deepStrictEqual(placeLines([{ n: 1, text: 'gone' }], ['x']), []);
+  assert.deepStrictEqual(hunksOf(patch), [{ lines: ['one', '++i;', 'two', 'three'], added: [1, 2, 3] }]);
+  const place = (lines, added, text) => placeLines([{ lines, added }], text);
+  assert.deepStrictEqual(place(['two'], [0], ['one', 'two']), [2]);
+  assert.deepStrictEqual(place(['one', 'two'], [1], ['zero', 'one', 'two']), [3]);
+  assert.deepStrictEqual(place(['two'], [0], ['x', 'two', 'two']), [], 'two candidates: do not guess');
+  assert.deepStrictEqual(place(['gone'], [0], ['x']), []);
+  // Found twice: the lines around it say which, even when a newer base put its twin at the old number.
+  const twin = ['a', '  go();', 'b', 'c', '  go();', 'd'];
+  assert.deepStrictEqual(place(['c', '  go();', 'd'], [1], twin), [5]);
+  assert.deepStrictEqual(place(['a', '  go();', 'b'], [1], twin), [2]);
+  const moved = hunksOf('@@ -1,2 +1,3 @@\n c\n+  go();\n d\n');
+  assert.deepStrictEqual(placeLines(moved, twin), [5], 'line 2 holds the same text, and is not the one');
+  assert.deepStrictEqual(place(['  go();', 'other'], [0], twin), [], 'the lines around it changed too');
+  const started = Date.now();
+  assert.deepStrictEqual(place([...Array(100000).fill('x'), 'y'], [5], Array(300000).fill('x')), []);
+  assert.ok(Date.now() - started < 2000, 'and a file made to be slow is given up on');
 });
 
 atest('OLD TESTS / PLANTED BUGS — both switches come from the base; a PR cannot flip either', async () => {
@@ -8040,6 +8151,11 @@ test('FAILURES — two tests with one name in two files are two tests, and a rep
   assert.strictEqual(failuresIn('✖ failing tests:\n✖ x (1ms)\n✖ x (2ms)').length, 2);
   const list = failureStream('✖ failing tests:\n✖ x (1ms)');
   assert.strictEqual(readFailures([list, list]).total, 2, 'the same line of two streams is two places');
+});
+test('FAILURES — pytest, one test with several inputs, whatever is in them', () => {
+  assert.deepStrictEqual(failuresIn('FAILED t.py::test_net[a - b] - assert 1 == 2\nFAILED t.py::test_net[a - c] - assert 1 == 3\nFAILED t.py::T::test_x[l[0] - 1]\nFAILED t.py::test_y - assert [1 - 2] == [3]\nFAILED t.py::test_z[cut - sho'), [
+    '`test_net (a - b)`: `assert 1 == 2`', '`test_net (a - c)`: `assert 1 == 3`', '`T › test_x (l0 - 1)`', '`test_y`: `assert 1 - 2 == 3`', '`test_zcut`: `sho`',
+  ]);
 });
 test('FAILURES — an old test says what the answer was and is, and a long list is cut with a count', () => {
   const text = Array.from({ length: 30 }, (_, i) => ` FAIL  a.test.js > t${i}\nAssertionError: expected -20300 to be -8523`).join('\n');

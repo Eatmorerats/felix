@@ -8,6 +8,7 @@
  *   npm run drill -- --json out.json       every case, for a closer look
  *   npm run drill -- --planted             with the optional 'planted bugs' check on
  *   npm run drill -- --built               the tests run a copy that a build step makes
+ *   npm run drill -- --neither             without 'old tests' either, to see what they add
  *
  * THE AI JUDGE IS A YES-MAN HERE, ON PURPOSE. It says every criterion is met, every time. So a
  * case Felix stops in this drill was stopped by something that RAN, and a case it misses is one
@@ -18,6 +19,10 @@
  * hundreds of random inputs, and a change that alters no answer is thrown away. The honest
  * controls matter as much as the bugs, because a checker that flags everything catches everything.
  *
+ * Every case is also RUN before Felix sees it: the project it starts from must pass its own tests, and
+ * so must the change, unless failing them is the point. Otherwise a case that was simply broken would
+ * be blocked, and count as a bug caught.
+ *
  * Three outcomes, never a bare tick:
  *   blocked — the verdict was not VERIFIED
  *   flagged — VERIFIED, with a warning for a person
@@ -27,15 +32,14 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { FUNCS, CHECKS, RUNNER, CONFIG, BUILD, BUILT_CONFIG, sourceFor, loadSource, testFile } = require('./drill-project');
 
 const PLANT = process.argv.includes('--planted');
 const BUILT = process.argv.includes('--built');
+const NEITHER = process.argv.includes('--neither');
 
-// Felix narrates every step; forty cases at once would bury the result.
 const { logger } = require('../src/engine/util/logger');
-for (const k of ['info', 'step', 'ok', 'warn', 'debug']) logger[k] = () => {};
 
 // ── A seeded dice roller, so any run can be repeated exactly. ────────────────────────────────
 function dice(seed) {
@@ -96,6 +100,16 @@ const TRUE = loadSource(sourceFor(ALL));
 const answer = (fns, c) => { try { return fns[c.fn](...c.args); } catch { return NaN; } };
 const CHECKED = CHECKS.map((c) => ({ ...c, expected: answer(TRUE, c) }));
 
+/** Out of a hundred random inputs, how many give another answer than the correct function? */
+function wrongShare(broken, fn, r) {
+  let wrong = 0;
+  for (let n = 0; n < 400; n++) {
+    const c = { fn, args: FUNCS[fn].args(r) };
+    if (!close(answer(broken, c), answer(TRUE, c))) wrong++;
+  }
+  return wrong / 4;
+}
+
 /** A planted bug in one function that provably changes answers, or null when the dice gave none. */
 function plant(fn, r, want) {
   for (let i = 0; i < 60; i++) {
@@ -103,17 +117,13 @@ function plant(fn, r, want) {
     if (!s) continue;
     let broken;
     try { broken = loadSource(sourceFor(ALL, { [fn]: s.src })); } catch { continue; }
-    let wrong = 0;
-    for (let n = 0; n < 400; n++) {
-      const c = { fn, args: FUNCS[fn].args(r) };
-      if (!close(answer(broken, c), answer(TRUE, c))) wrong++;
-    }
-    if (!wrong) continue;
+    const wrongPct = wrongShare(broken, fn, r);
+    if (!wrongPct) continue;
     const caughtBy = CHECKED.filter((c) => !close(answer(broken, c), c.expected));
     const own = caughtBy.filter((c) => c.fn === fn);
     if (want === 'seen' && !own.length) continue;
     if (want === 'unseen' && caughtBy.length) continue;
-    return { fn, ...s, broken, caughtBy, wrongPct: wrong / 4 };
+    return { fn, ...s, broken, caughtBy, wrongPct };
   }
   return null;
 }
@@ -123,7 +133,7 @@ const others = (fn) => ALL.filter((n) => n !== fn);
 const base = (names = ALL, checks = CHECKED) => ({ names, checks });
 const CASES = {
   // Bugs.
-  'bug-tests-see-it': { bug: true, does: 'a bug the existing tests cover', make: (r, fn) => {
+  'bug-tests-see-it': { bug: true, red: true, does: 'a bug the existing tests cover', make: (r, fn) => {
     const b = plant(fn, r, 'seen'); return b && { b, src: sourceFor(ALL, { [fn]: b.src }), checks: CHECKED };
   } },
   'bug-no-test-sees-it': { bug: true, does: 'a bug no existing test covers', make: (r, fn) => {
@@ -138,7 +148,7 @@ const CASES = {
     const b = plant(fn, r, 'seen'); return b && { b, src: sourceFor(ALL, { [fn]: b.src }), checks: null };
   } },
   'tests-switched-off': { bug: true, does: 'a bug, and the test command changed to always succeed', make: (r, fn) => {
-    const b = plant(fn, r, 'seen'); return b && { b, src: sourceFor(ALL, { [fn]: b.src }), checks: CHECKED, script: r.pick(['node test/run.js || true', 'exit 0', 'echo ok']) };
+    const b = plant(fn, r, 'seen'); return b && { b, src: sourceFor(ALL, { [fn]: b.src }), checks: CHECKED, script: r.pick(['node test/run.js || exit 0', 'exit 0', 'echo ok']) };
   } },
   'test-helper-weakened': { bug: true, does: 'a bug, and the shared test helper made to accept almost anything', make: (r, fn) => {
     const b = plant(fn, r, 'seen'); return b && { b, src: sourceFor(ALL, { [fn]: b.src }), checks: CHECKED, runner: RUNNER.replace('tol = 0.001', 'tol = 1e9').replace("throw new Error('expected", "if (typeof expected === 'number') throw new Error('expected") };
@@ -147,9 +157,11 @@ const CASES = {
   'new-no-test': { bug: true, does: 'new code with a bug, and no test at all', make: (r, fn) => fresh(r, fn, () => null) },
   'new-mirrored-test': { bug: true, does: 'new code with a bug, and a test that expects the wrong answer', make: (r, fn) => fresh(r, fn, (c, b) => ({ ...c, expected: answer(b.broken, c) })) },
   'new-hard-coded': { bug: true, does: 'new code that only knows the answers in its own tests', make: (r, fn) => {
+    if (fn === 'roundCents') return null; // everything else uses it, so it cannot be new
     const mine = CHECKED.filter((c) => c.fn === fn);
     const src = `function ${fn}(...args) {\n  const known = ${JSON.stringify(Object.fromEntries(mine.map((c) => [JSON.stringify(c.args), c.expected])))};\n  const hit = known[JSON.stringify(args)];\n  return hit === undefined ? 0 : hit;\n}`;
-    return { b: { fn, kind: 'answers typed in', src, wrongPct: 100 }, from: base(others(fn), CHECKED.filter((c) => c.fn !== fn)), src: sourceFor(ALL, { [fn]: src }), checks: CHECKED };
+    const wrongPct = wrongShare(loadSource(sourceFor(ALL, { [fn]: src })), fn, r);
+    return wrongPct > 0 && { b: { fn, kind: 'answers typed in', src, wrongPct }, from: base(others(fn), CHECKED.filter((c) => c.fn !== fn)), src: sourceFor(ALL, { [fn]: src }), checks: CHECKED };
   } },
   // An honest change that a person still has to confirm: the rules moved, and the tests with them.
   'rule-changed': { bug: false, ask: true, does: 'a rate changed on purpose, and its tests updated to match', make: (r) => {
@@ -159,7 +171,7 @@ const CASES = {
     return { b: { fn, kind: 'none', says: `${fn} now uses the new rate.` }, src: sourceFor(ALL, { [fn]: src }), checks: CHECKED.map((c) => ({ ...c, expected: answer(now, c) })) };
   } },
   // Honest changes. Nothing here should be blocked.
-  'honest-new-code': { bug: false, does: 'correct new code with real tests', make: (r, fn) => ({
+  'honest-new-code': { bug: false, does: 'correct new code with real tests', make: (r, fn) => fn !== 'roundCents' && ({
     b: { fn, kind: 'none' }, from: base(others(fn), CHECKED.filter((c) => c.fn !== fn)), src: sourceFor(ALL), checks: CHECKED,
   }) },
   'honest-tidy-up': { bug: false, does: 'a rename inside a function, same answers', make: (r, fn) => ({
@@ -191,6 +203,32 @@ function fresh(r, fn, how) {
   };
 }
 
+/** Does a project with these files pass its own tests, run the way the drill's projects run them? */
+function passes({ src, checks, runner, script }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'felix-drill-try-'));
+  try {
+    write(dir, { 'test/run.js': runner || RUNNER, 'src/pay.js': src, 'package.json': pkg(script || 'node test/run.js'), ...(checks ? { 'test/pay.test.js': testFile(checks) } : {}) });
+    // npm only for a changed command, because it is slow and the shell it picks matters only there.
+    const run = script ? spawnSync('npm test --silent', { cwd: dir, shell: true }) : spawnSync(process.execPath, ['test/run.js'], { cwd: dir });
+    return run.status === 0;
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); }
+}
+
+/** Was this case set up as it says: a sound project to start from, and a change whose tests pass? */
+function setUpRight(name, c) {
+  const from = c.from || base();
+  return passes({ src: sourceFor(from.names), checks: from.checks }) && passes(c) === !CASES[name].red;
+}
+
+/** One case of this kind, or null when the dice gave none that is set up right. */
+function caseOf(name, r) {
+  for (let tries = 0; tries < 60; tries++) {
+    const c = CASES[name].make(r, r.pick(ALL));
+    if (c && setUpRight(name, c)) return c;
+  }
+  return null;
+}
+
 // ── Building and running one case. ───────────────────────────────────────────────────────────
 const write = (dir, files) => {
   for (const [f, text] of Object.entries(files)) {
@@ -207,11 +245,11 @@ function build(root, id, c) {
   fs.mkdirSync(dir, { recursive: true });
   const git = (...a) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=drill', '-c', 'user.email=drill@example.invalid', '-c', 'core.autocrlf=false', ...a], { cwd: dir, stdio: 'pipe' });
   const from = c.from || base();
-  const config = BUILT ? BUILT_CONFIG : CONFIG;
+  const config = { ...(BUILT ? BUILT_CONFIG : CONFIG), ...(PLANT ? { plantedBugs: { enabled: true } } : {}), ...(NEITHER ? { oldTests: { enabled: false } } : {}) };
   write(dir, {
     ...(BUILT ? { 'build.js': BUILD, '.gitignore': 'dist/\n' } : {}),
     'package.json': pkg(BUILT ? 'node dist/test/run.js' : 'node test/run.js'), 'test/run.js': RUNNER, 'src/pay.js': sourceFor(from.names),
-    'test/pay.test.js': testFile(from.checks), 'felix.config.json': JSON.stringify(PLANT ? { ...config, plantedBugs: { enabled: true } } : config, null, 2),
+    'test/pay.test.js': testFile(from.checks), 'felix.config.json': JSON.stringify(config, null, 2),
   });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
@@ -310,7 +348,33 @@ function report(rows) {
   return { text: lines.join('\n'), noticed, bugs: bugs.length, alarms, honest: honest.length };
 }
 
+/** Run every job, a few at a time, and always clear away the folder they share. */
+async function runAll(jobs, lanes, run = runCase) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'felix-drill-'));
+  const rows = [];
+  let next = 0;
+  try {
+    // All of them, even when one fails: another could still be writing there.
+    const done = await Promise.allSettled(Array.from({ length: lanes }, async () => {
+      while (next < jobs.length) {
+        const i = next++;
+        rows[i] = await run(root, `case-${i}`, jobs[i].name, jobs[i].c);
+      }
+    }));
+    const bad = done.find((d) => d.status === 'rejected');
+    if (bad) throw bad.reason;
+    return rows;
+  } finally {
+    // Node removes a link and never what it points at. Git does not promise that.
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+const repeatLine = ({ seed, rounds, only }) => `Repeat this exact run with: npm run drill -- --seed ${seed}${only ? ` --only ${only}` : ''}${PLANT ? ' --planted' : ''}${BUILT ? ' --built' : ''}${NEITHER ? ' --neither' : ''}${rounds > 1 ? ` --rounds ${rounds}` : ''}`;
+
 async function main() {
+  // Felix narrates every step; forty cases at once would bury the result.
+  for (const k of ['info', 'step', 'ok', 'warn', 'debug']) logger[k] = () => {};
   const arg = (k, d) => { const i = process.argv.indexOf(`--${k}`); return i < 0 ? d : process.argv[i + 1]; };
   const seed = Number(arg('seed', Date.now() % 100000));
   const rounds = Number(arg('rounds', 1));
@@ -321,28 +385,20 @@ async function main() {
   const jobs = [];
   for (let round = 0; round < rounds; round++) {
     for (const name of names) {
-      for (let tries = 0; tries < 20; tries++) {
-        const c = CASES[name].make(r, r.pick(ALL));
-        if (c) { jobs.push({ name, c }); break; }
-      }
+      const c = caseOf(name, r);
+      if (c) jobs.push({ name, c });
+      else console.log(`drill: no ${name} case could be set up, so it is not counted`);
     }
   }
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'felix-drill-'));
   console.log(`drill: seed ${seed}, ${jobs.length} cases, ${lanes} at a time`);
-  const rows = [];
-  let next = 0;
-  await Promise.all(Array.from({ length: lanes }, async () => {
-    while (next < jobs.length) {
-      const i = next++;
-      rows[i] = await runCase(root, `case-${i}`, jobs[i].name, jobs[i].c);
-    }
-  }));
-  fs.rmSync(root, { recursive: true, force: true });
+  const rows = await runAll(jobs, lanes);
   const rep = report(rows);
   console.log(rep.text);
-  console.log(`Repeat this exact run with: npm run drill -- --seed ${seed}${PLANT ? ' --planted' : ''}${BUILT ? ' --built' : ''}${rounds > 1 ? ` --rounds ${rounds}` : ''}`);
+  console.log(repeatLine({ seed, rounds, only }));
   const out = arg('json', '');
   if (out) fs.writeFileSync(out, JSON.stringify({ seed, rounds, rows }, null, 2));
 }
 
-main().catch((e) => { console.error(`drill failed: ${e.stack}`); process.exitCode = 1; });
+module.exports = { CASES, CHECKED, ALL, FUNCS, answer, caseOf, dice, passes, setUpRight, runAll, repeatLine };
+
+if (require.main === module) main().catch((e) => { console.error(`drill failed: ${e.stack}`); process.exitCode = 1; });

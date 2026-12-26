@@ -40,8 +40,9 @@ const NAMES = [
   // jest: "  ● net pay › never goes below zero"
   { re: /^● (?!Console$|Validation |Deprecation )(.+)$/, file: (m, last) => last, make: (m) => ({ name: m[1] }) },
   // pytest: "FAILED tests/test_pay.py::TestPay::test_net - assert 3700 == 3800". Which side is the
-  // answer is up to whoever wrote the test, so the comparison is quoted as it stands.
-  { re: /^FAILED (\S+?\.py)::(.+?)(?: - (.+))?$/, file: (m) => m[1], make: (m) => ({ name: m[2].replace(/::/g, ' › '), ...(m[3] ? { why: m[3] } : {}) }) },
+  // answer is up to whoever wrote the test, so the comparison is quoted as it stands. The square brackets
+  // of a test run with several inputs belong to its name, and can hold " - " themselves.
+  { re: /^FAILED (\S+?\.py)::(?:([^[]+?(?:\[(?:[^[\]]|\[[^[\]]*\])*\]|\[.*?\])?)|(.+?))(?: - (.+))?$/, file: (m) => m[1], make: (m) => ({ name: (m[2] || m[3]).replace(/::/g, ' › ').replace(/\[(.*)\]$/, ' ($1)'), ...(m[4] ? { why: m[4] } : {}) }) },
   // node:test: "✖ never goes below zero (2.2ms)", once as it runs and again in the list at the end.
   // As it runs a group looks the same as a test, so only the list counts, where each is one test.
   { re: /^✖ (.+) \(\d[\d.]*ms\)$/, inNodeList: true, file: (m, last, place) => place, make: (m) => ({ name: m[1] }) },

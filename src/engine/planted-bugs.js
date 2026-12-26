@@ -188,31 +188,63 @@ function mistakesOn(code, file) {
 
 // ── Which lines, and which mistakes ──────────────────────────────────────────────────────────
 /**
- * The lines a patch adds: [{ n, text }]. crap.js has a parser for the numbers alone; the text is
- * needed too, and counting by the hunk's own totals keeps an added `++i` from reading as a header.
+ * The parts of a patch, as the file reads after it: [{ lines, added }], where `added` holds the places
+ * in `lines` of the new ones. crap.js has a parser for the line numbers alone. Counting by the hunk's
+ * own totals keeps an added `++i` from reading as a header.
  */
-function addedLines(patch) {
-  const added = [];
-  let n = 0;
+function hunksOf(patch) {
+  const hunks = [];
   let oldLeft = 0;
   let newLeft = 0;
   for (const line of String(patch || '').split('\n')) {
     if (oldLeft <= 0 && newLeft <= 0) {
-      const h = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-      if (h) { n = Number(h[2]); oldLeft = Number(h[1] ?? 1); newLeft = Number(h[3] ?? 1); }
-    } else if (line[0] === '+') { added.push({ n, text: line.slice(1).replace(/\r$/, '') }); n++; newLeft--; }
-    else if (line[0] === '-') oldLeft--;
-    else if (line[0] !== '\\') { n++; oldLeft--; newLeft--; }
+      const h = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
+      if (h) { hunks.push({ lines: [], added: [] }); oldLeft = Number(h[1] ?? 1); newLeft = Number(h[2] ?? 1); }
+      continue;
+    }
+    if (line[0] === '-') { oldLeft--; continue; }
+    if (line[0] === '\\') continue;
+    const hunk = hunks[hunks.length - 1];
+    if (line[0] === '+') hunk.added.push(hunk.lines.length);
+    else oldLeft--;
+    hunk.lines.push(line.slice(1).replace(/\r$/, ''));
+    newLeft--;
   }
-  return added;
+  return hunks;
 }
 
-/** Where a file's added lines are in the tree under test, which a newer base may have shifted. */
-function placeLines(added, lines) {
+/**
+ * Where a file's added lines are in the tree under test. A newer base may have shifted them, so their
+ * numbers are not used. A line found once is that line. One found more often is placed by the lines
+ * around it in the patch, and left out when those do not settle it either.
+ */
+function placeLines(hunks, lines) {
   const where = new Map();
-  lines.forEach((text, i) => where.set(text, where.has(text) ? null : i + 1)); // null: more than one
-  return [...new Set(added.map(({ n, text }) => (lines[n - 1] === text ? n : where.get(text))).filter(Boolean))]
-    .sort((a, b) => a - b);
+  lines.forEach((text, i) => where.set(text, where.has(text) ? null : i)); // null: more than one
+  let looks = 5e6; // a file of nothing but the same line could take for ever
+  const only = (want) => {
+    let found = null;
+    for (let at = 0; at + want.length <= lines.length; at++) {
+      let k = 0;
+      while (k < want.length && lines[at + k] === want[k]) k++;
+      looks -= k + 1;
+      if (looks < 0) return null;
+      if (k < want.length) continue;
+      if (found !== null) return null;
+      found = at;
+    }
+    return found;
+  };
+  const placed = new Set();
+  for (const hunk of hunks) {
+    const twice = hunk.added.some((k) => where.get(hunk.lines[k]) === null);
+    const start = twice ? only(hunk.lines) : null;
+    for (const k of hunk.added) {
+      const at = where.get(hunk.lines[k]) ?? (start !== null && lines[start + k] === hunk.lines[k] ? start + k : null);
+      if (at !== null) placed.add(at + 1);
+    }
+  }
+  return [...placed].sort((a, b) => a - b);
 }
 
 /** Dice that always roll the same for the same commit. */
@@ -312,7 +344,7 @@ function planPlantedBugs({ root, headSha, changes, files, config, isTest }) {
     let here = 0;
     const lines = text.split(/\r?\n/);
     const code = maskCode(text, /\.py$/i.test(f.filename)).split(/\r?\n/);
-    for (const line of placeLines(addedLines(f.patch), lines)) {
+    for (const line of placeLines(hunksOf(f.patch), lines)) {
       for (const m of mistakesOn(code[line - 1], f.filename)) { sites.add({ file: f.filename, line, ...m }); here++; }
     }
     if (here) places++;
@@ -521,5 +553,5 @@ async function runPlantedBugs(plan, ctx) {
 }
 
 module.exports = {
-  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, addedLines, placeLines, choose, evenly, withBug, NAME,
+  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, hunksOf, placeLines, choose, evenly, withBug, NAME,
 };

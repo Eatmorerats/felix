@@ -20,11 +20,16 @@ function after(text, first, line) {
 }
 
 const JS = (text) => after(text, /^#!.*(\r?\n|$)/, `throw new Error('${WHY}');`);
+// Python insists that `from __future__` comes before any code. The whole statement, which can run over
+// several lines in brackets or after a backslash. A comment is taken to the end of its line or not at
+// all: with a choice, a row of # and no closing bracket would keep this busy for ever.
+const GAP = '(?:[ \\t]|\\\\\\r?\\n)';
+const FUTURE = new RegExp(`^from${GAP}+__future__${GAP}+import(?:${GAP}*\\((?:#[^\\n]*\\n|[^)#]){0,2000}\\))?(?:[^\\\\\\n]|\\\\\\r?\\n|\\\\)*(?:\\n|$)`, 'gm');
+const FUTURE_WITHIN = 65536; // it has to come near the top, and a huge file should not be searched
 const LANGUAGES = {
   js: JS, mjs: JS, cjs: JS, jsx: JS, ts: JS, mts: JS, cts: JS, tsx: JS,
-  // Python insists that `from __future__` comes before any code.
   py: (text) => {
-    const future = [...text.matchAll(/^from __future__ import [^(\n]*(\r?\n|$)/gm)].pop();
+    const future = [...text.slice(0, FUTURE_WITHIN).matchAll(FUTURE)].pop();
     if (!future) return after(text, /^(#.*(\r?\n|$))+/, `raise Exception('${WHY}')`);
     const at = future.index + future[0].length;
     return `${text.slice(0, at)}${future[0].endsWith('\n') ? '' : '\n'}raise Exception('${WHY}')\n${text.slice(at)}`;

@@ -7,8 +7,9 @@
  * prompt.js never shows either row to the AI judge, whatever it says.
  */
 
+const path = require('path');
 const { resolveOldTests, resolvePlantedBugs } = require('./config');
-const { FAST_MS, changesBetween, testMatcher, row } = require('./rerun');
+const { FAST_MS, changesBetween, filesAt, testMatcher, row } = require('./rerun');
 const oldTests = require('./old-tests');
 const plantedBugs = require('./planted-bugs');
 const { LABELS, createClock } = require('./timing');
@@ -42,13 +43,27 @@ function planReruns({ root, oldSha, headSha, config, files }) {
     if (!want) return null;
     return read.skip ? read : attempt(fn);
   };
+  const planted = plan(wantPlanted, () => {
+    const made = plantedBugs.planPlantedBugs({ root, headSha, files: files || [], config, ...read });
+    return made && { ...made, leftover: builtCopyKept(root, read) };
+  });
   return {
     old: plan(wantOld, () => oldTests.planOldTests({ root, config, ...read })),
-    planted: plan(wantPlanted, () => plantedBugs.planPlantedBugs({ root, headSha, files: files || [], config, ...read })),
+    planted,
   };
 }
 
 const LEFTOVER_TEST = 'did not run: this change deletes or renames a test file, and a built copy of the old one may still be there to notice bugs that the tests it leaves do not';
+
+/**
+ * Is there a file in the repo that could be the built copy of a test this change deletes? Some projects
+ * commit what they build. It goes by name alone, whatever the folder and the ending.
+ */
+function builtCopyKept(root, { changes, isTest }) {
+  const bare = (file) => path.posix.parse(file).name;
+  const gone = new Set([...changes].filter(([file, c]) => c.oldSha && !c.newSha && isTest(file)).map(([file]) => bare(file)));
+  return gone.size > 0 && [...filesAt(root, 'HEAD', { all: true }).keys()].some((file) => gone.has(bare(file)));
+}
 
 /** Run whichever checks have a plan, old tests first. Only call this when the tests passed. */
 async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = [], clock = createClock(), ...rest }) {
@@ -85,7 +100,7 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
     }
     // Files left behind by the check before would be tested as if the pull request wrote them.
     if (!clean) { rows.push(row(name, 'skip', 'did not run: the last check could not put the folder back as it was')); continue; }
-    if (leftover) { rows.push(row(name, 'skip', LEFTOVER_TEST)); continue; }
+    if (leftover || plan.leftover) { rows.push(row(name, 'skip', LEFTOVER_TEST)); continue; }
     try {
       const done = await clock.time(label, () => start(plan, ctx));
       clean = done.clean;

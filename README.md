@@ -929,7 +929,7 @@ What it does not do:
 - It does not put back test-runner settings: `vitest.config.*`, `jest.config.*`, `.mocharc.*`,
   `pytest.ini`, `tox.ini`, an added `conftest.py`, or the pytest and tox parts of `pyproject.toml` and
   `setup.cfg`. Settings can leave single tests out, so when a PR edits them, or any `conftest.py`, the row
-  is never a pass. The same goes for `vite.config.*` when a line that mentions tests changed.
+  is never a pass. The same goes for any change to a `vite.config.*` that mentions tests.
 - A linter, format check or type check inside the test command notices a broken file as well as a test
   does. The old tests still really succeeded, but "was run" may then mean only that it was linted.
 - It sees that a file was run, not every test in it. A test left out by name, in a file that still
@@ -978,7 +978,8 @@ What it does not do:
 - If the test command also runs a linter or a type check, a bug that only the linter notices counts as
   noticed.
 - It does not run after a pull request that deletes or renames a test file in a project with a setup or
-  build step. A built copy of the old test may still be there, and would notice bugs for it.
+  build step. A built copy of the old test may still be there, and would notice bugs for it. The same
+  goes when a file with the deleted test's name, whatever its folder and ending, is still in the repo.
 - In a very large PR it looks at only some of the changed files, and names ones it did not examine.
 - It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
   Felix changes files.

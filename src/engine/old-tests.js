@@ -30,7 +30,7 @@ const { createSwap, SwapError } = require('./swap');
 const { breakFile, PROSE, DATA } = require('./break-file');
 const { reached, reachedScriptChanged } = require('./npm-scripts');
 const {
-  MAX_ONE_FILES, isBlob, readBlobs, rootFiles, inTestTree, shown, nameSome, NOT_BACK, row, isPlain, oneFile, setupSteps, runSteps,
+  MAX_ONE_FILES, isBlob, readBlobs, filesAt, inTestTree, shown, nameSome, NOT_BACK, row, isPlain, oneFile, setupSteps, runSteps,
 } = require('./rerun');
 const { logger } = require('./util/logger');
 
@@ -46,6 +46,8 @@ const OUT_OF_TIME = 'no answer: the time allowed for running the old tests ran o
 const RUNNER_SETTINGS = /(^|\/)((vitest|jest|playwright)\.config\.[^/]+|vitest\.workspace\.[^/]+|pytest\.ini|tox\.ini|\.mocharc\.[^/]+)$/;
 // These hold other things too, so only the part about tests counts.
 const VITE = /(^|\/)vite\.config\.[^/]+$/;
+// Any mention, since the settings can also arrive as `{ plugins, test }`. Only "latest" is not one.
+const VITE_TEST = /(?<!la)test/i;
 const SHARED_SETTINGS = /(^|\/)(pyproject\.toml|setup\.cfg|vite\.config\.[^/]+)$/;
 // Both settings and test support. An old one is put back like any other test file, but a new one stays.
 const CONFTEST = /(^|\/)conftest\.py$/;
@@ -71,7 +73,7 @@ function parse(buf) {
  * only when felix.config.json changed: a detected command changes with package.json or a lock file.
  */
 function configAt(root, sha) {
-  const at = rootFiles(root, sha);
+  const at = filesAt(root, sha);
   const names = [CONFIG_FILENAME, ...MANIFESTS].filter((n) => at.has(n));
   const blobs = readBlobs(root, names.map((n) => at.get(n)));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'felix-old-config-'));
@@ -88,13 +90,15 @@ const sameText = (a, b) => {
 };
 
 /**
- * The lines of a shared settings file that are about tests: those that say so in a vite config, and the
- * pytest and tox parts of the others. A new plugin or a dependency bump is not one.
+ * The lines of a shared settings file that are about tests: the pytest and tox parts, so a dependency
+ * bump is not one. A vite config is code, so there it is every line, or none when it never mentions tests.
  */
 function testSections(file, buf) {
+  const all = buf ? buf.toString('utf8') : '';
+  const vite = VITE.test(file) && VITE_TEST.test(all);
   let section = '';
-  return (buf ? buf.toString('utf8') : '').split(/\r?\n/).map((l) => l.trim()).filter((line) => {
-    if (VITE.test(file)) return /test/i.test(line);
+  return all.split(/\r?\n/).map((l) => l.trim()).filter((line) => {
+    if (VITE.test(file)) return vite;
     // [tool.pytest.ini_options], and not ["a"] on a line of its own inside a list.
     const header = line.match(/^\[\[?\s*([\w.:\- "']+?)\s*\]\]?\s*(#.*)?$/);
     if (header && !/^["'][^"']*["']$/.test(header[1])) section = header[1].replace(/["'\s]/g, '');
@@ -106,12 +110,12 @@ function testSections(file, buf) {
 
 /**
  * The base's commands, and the scripts they reach in the package.json they run in: "npm test" there may
- * lead on to a script in another package. One that is not at the top and did not change is not read.
+ * lead on to a script in another package.
  */
 function commandsWithScripts(root, was, workdir, changes) {
   const cmds = [was.test, was.preTest, was.smoke];
   const file = path.posix.join((workdir || '').trim() || '.', 'package.json');
-  const sha = changes.has(file) ? changes.get(file).oldSha : rootFiles(root, 'HEAD').get(file);
+  const sha = changes.has(file) ? changes.get(file).oldSha : filesAt(root, 'HEAD', { only: file }).get(file);
   const top = sha && parse(readBlobs(root, [sha]).get(sha));
   const scripts = (top && top.scripts) || {};
   return [...cmds, ...[...reached(cmds, scripts)].map((name) => scripts[name])];

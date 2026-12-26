@@ -81,9 +81,9 @@ function readBlobs(root, shas) {
 }
 
 /** The names at the top of a commit's tree, with the blob each holds. */
-function rootFiles(root, sha) {
+function filesAt(root, sha, { all = false, only } = {}) {
   const names = new Map();
-  for (const line of git(root, ['ls-tree', '-z', '--full-tree', `${sha}^{commit}`]).toString('utf8').split('\0')) {
+  for (const line of git(root, ['ls-tree', '-z', '--full-tree', ...(all ? ['-r'] : []), `${sha}^{commit}`, ...(only ? ['--', only] : [])]).toString('utf8').split('\0')) {
     const m = line.match(/^(\d+) blob ([0-9a-f]+)\t([\s\S]+)$/);
     if (m && isBlob(m[1])) names.set(m[3], m[2]);
   }
@@ -223,6 +223,6 @@ async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGo
 }
 
 module.exports = {
-  FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, blobSizes, rootFiles, testMatcher, inTestTree,
+  FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, blobSizes, filesAt, testMatcher, inTestTree,
   shown, nameSome, NOT_BACK, row, isPlain, oneFile, setupSteps, joinFailures, runSteps,
 };
