@@ -6690,6 +6690,8 @@ test('FAILURES — a reason never lands on another test', () => {
   assert.deepStrictEqual(failuresIn(`  ● A net pay lines\n${'    + a line of the difference\n'.repeat(9)}    Error: expected 1 to be 2`), ['`A net pay lines`']);
   // Names on one stream and reasons on the other say nothing about which belongs to which.
   assert.deepStrictEqual(failureLines(readFailures([failureStream('✗ a\n✗ c'), failureStream('Error: boom')])), ['`a`', '`c`']);
+  // A plain script's next line may be about anything.
+  assert.deepStrictEqual(failuresIn('✗ net pay\nsome other step\n3 !== 4\nError: expected 1 to be 2'), ['`net pay`']);
   // Which side is the answer is the test writer's habit in pytest, so neither is called wrong.
   assert.deepStrictEqual(failuresIn('FAILED t.py::test_net - assert 3800 == 3700'), ['`test_net`: `assert 3800 == 3700`']);
   assert.deepStrictEqual(failuresIn('FAILED t.py::test_cap - assert 7 <= 5'), ['`test_cap`: `assert 7 ≤ 5`']);

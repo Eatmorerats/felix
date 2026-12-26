@@ -45,8 +45,9 @@ const NAMES = [
   // node:test: "✖ never goes below zero (2.2ms)", once as it runs and again in the list at the end.
   // As it runs a group looks the same as a test, so only the list counts, where each is one test.
   { re: /^✖ (.+) \(\d[\d.]*ms\)$/, inNodeList: true, file: (m, last, place) => place, make: (m) => ({ name: m[1] }) },
-  // plain scripts, Felix's own among them: "  ✗ never goes below zero"
-  { re: /^✗ (.+)$/, make: (m) => ({ name: m[1] }) },
+  // plain scripts, Felix's own among them: "  ✗ never goes below zero". They have no agreed way to
+  // give a reason, and the next line may be about something else, so the name stands alone.
+  { re: /^✗ (.+)$/, nameOnly: true, make: (m) => ({ name: m[1] }) },
 ];
 
 // ── A line that says why ─────────────────────────────────────────────────────────────────────
@@ -102,6 +103,7 @@ function readStream(lines, found, stream) {
       found.set(key, Object.assign(known, test));
       // vitest prints one reason under several names, on lines that follow each other.
       open = kind.shares && at === namedAt + 1 ? [...open, known] : [known];
+      if (kind.nameOnly) open = [];
       namedAt = at;
       sides = {};
       continue;
