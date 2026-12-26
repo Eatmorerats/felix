@@ -6601,6 +6601,130 @@ test('GROUPS — a test that no group ran is caught', () => {
   assert.match(tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 2, 0, 6)]).problems[0], /disagree/);
 });
 
+console.log('cleaning up a sandbox never reaches outside it');
+const { removeWorktree } = require('../src/engine/util/worktree');
+const { createLocalSandbox: makeLocalSandbox } = require('../src/engine/sandbox');
+/** A real repo, and a folder next to it that a link can point at. */
+function cleanupFixture() {
+  const d = tmpdir();
+  const repo = path.join(d, 'repo');
+  const outside = path.join(d, 'outside');
+  fs.mkdirSync(path.join(outside, 'sub'), { recursive: true });
+  for (const f of ['precious.txt', 'sub/also.txt']) fs.writeFileSync(path.join(outside, f), 'keep me');
+  fs.mkdirSync(repo);
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { cwd: repo, stdio: 'pipe' }).toString().trim();
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'a');
+  return {
+    d, repo, git, sha: git('rev-parse', 'HEAD'),
+    // What an install or a pull request can leave behind. On Windows this is a junction.
+    plant: (dir) => {
+      fs.mkdirSync(path.join(dir, 'deep'), { recursive: true });
+      for (const at of ['node_modules', 'deep/link']) fs.symlinkSync(outside, path.join(dir, at), 'junction');
+    },
+    kept: () => ['precious.txt', 'sub/also.txt'].filter((f) => fs.existsSync(path.join(outside, f))).length,
+    worktrees: () => git('worktree', 'list').split('\n').length,
+  };
+}
+atest('CLEANUP — a link out of the sandbox is removed, and the folder behind it is not touched', async () => {
+  const fx = cleanupFixture();
+  try {
+    const first = await makeLocalSandbox({ repoPath: fx.repo, sha: fx.sha });
+    fx.plant(first.dir);
+    // A second sandbox at the same place clears the first one, as after a crash.
+    const second = await makeLocalSandbox({ repoPath: fx.repo, sha: fx.sha });
+    assert.strictEqual(second.dir, first.dir);
+    assert.strictEqual(fx.kept(), 2, 'clearing a leftover sandbox');
+    assert.ok(!fs.existsSync(path.join(second.dir, 'node_modules')), 'the leftover really was cleared');
+    fx.plant(second.dir);
+    await second.teardown();
+    assert.strictEqual(fx.kept(), 2, 'teardown');
+    assert.ok(!fs.existsSync(second.dir));
+    assert.strictEqual(fx.worktrees(), 1, 'git has forgotten it too');
+  } finally { fs.rmSync(fx.d, { recursive: true, force: true }); }
+});
+atest('CLEANUP — git is never asked to finish a delete that failed', async () => {
+  const calls = [];
+  const real = fs.promises.rm;
+  fs.promises.rm = async () => { throw Object.assign(new Error('in use'), { code: 'EBUSY' }); };
+  try {
+    await assert.rejects(removeWorktree({ dir: 'x', repoPath: '.', env: {}, run: async (c) => { calls.push(c); } }), /in use/);
+  } finally { fs.promises.rm = real; }
+  assert.deepStrictEqual(calls, []);
+});
+atest('CLEANUP — a folder that will not delete skips the deps check, and never the whole run', async () => {
+  const calls = [];
+  const real = fs.promises.rm;
+  fs.promises.rm = async () => { throw Object.assign(new Error('in use'), { code: 'EBUSY' }); };
+  let row;
+  try {
+    row = await runDepsCheck({
+      repoPath: tmpdir(), baseSha: 'base1234', headSha: 'head1234', filesAll: [{ filename: 'a.js' }],
+      config: {}, deps: { run: async (c) => { calls.push(c); return { code: 0, combined: '' }; }, dcBin: 'dc' },
+    });
+  } finally { fs.promises.rm = real; }
+  assert.strictEqual(row.status, 'skip');
+  assert.strictEqual(row.hard, false);
+  assert.deepStrictEqual(calls, []);
+});
+atest('CLEANUP — a link that will not go stops the delete, and what is behind it stays', async () => {
+  const fx = cleanupFixture();
+  const dir = path.join(fx.d, 'box');
+  fx.plant(dir);
+  const calls = [];
+  const real = { unlink: fs.promises.unlink, rm: fs.promises.rm };
+  fs.promises.unlink = async () => { throw Object.assign(new Error('not allowed'), { code: 'EPERM' }); };
+  fs.promises.rm = async () => { calls.push('rm'); };
+  try {
+    await assert.rejects(removeWorktree({ dir, repoPath: fx.repo, env: {}, run: async () => { calls.push('git'); } }), /not allowed/);
+    assert.deepStrictEqual(calls, []);
+    assert.strictEqual(fx.kept(), 2);
+  } finally { Object.assign(fs.promises, real); fs.rmSync(fx.d, { recursive: true, force: true }); }
+});
+atest('CLEANUP — the links go first, and Node is not told to retry at every level', async () => {
+  const fx = cleanupFixture();
+  const dir = path.join(fx.d, 'box');
+  fx.plant(dir);
+  const real = fs.promises.rm;
+  let seen;
+  fs.promises.rm = async (d, opts) => {
+    seen = { opts, links: [path.join(d, 'node_modules'), path.join(d, 'deep', 'link')].filter((f) => fs.existsSync(f)).length };
+    return real(d, opts);
+  };
+  try {
+    await removeWorktree({ dir, repoPath: fx.repo, env: {}, run: async () => {} });
+    assert.deepStrictEqual(seen, { opts: { recursive: true, force: true }, links: 0 });
+    assert.ok(!fs.existsSync(dir));
+    assert.strictEqual(fx.kept(), 2);
+  } finally { fs.promises.rm = real; fs.rmSync(fx.d, { recursive: true, force: true }); }
+});
+if (process.platform === 'win32') atest('CLEANUP — a program still sitting deep in the folder is given up on within seconds', async () => {
+  const { spawn } = require('child_process');
+  const d = tmpdir();
+  const deep = path.join(d, 'box', 'a', 'b', 'c');
+  fs.mkdirSync(deep, { recursive: true });
+  const child = spawn(process.execPath, ['-e', "console.log('up'); setTimeout(() => {}, 60000)"], { cwd: deep, stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    await new Promise((r) => { child.stdout.once('data', r); });
+    const started = Date.now();
+    await assert.rejects(removeWorktree({ dir: path.join(d, 'box'), repoPath: d, env: {}, run: async () => {} }));
+    assert.ok(Date.now() - started < 10000, `${Date.now() - started} ms`);
+  } finally {
+    child.kill();
+    await new Promise((r) => { child.once('exit', r); });
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+test('CLEANUP — nothing else in src removes a worktree', () => {
+  const files = fs.readdirSync(path.join(__dirname, '..', 'src'), { recursive: true }).filter((f) => f.endsWith('.js'));
+  assert.ok(files.length > 20);
+  const code = (f) => fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '');
+  const found = files.filter((f) => /worktree['", ]+remove/.test(code(f)));
+  assert.deepStrictEqual(found.map((f) => f.replace(/\\/g, '/')), ['engine/util/worktree.js']);
+});
+
 // Run the deferred async tests (judge wire-contract) after the sync suite, then tally.
 (async () => {
   if (asyncTests.length) console.log('async — judge wire contract (R2b) + clean-env call sites');

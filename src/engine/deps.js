@@ -43,6 +43,7 @@
 const picomatch = require('picomatch');
 const { buildCleanEnv } = require('./util/env');
 const { logger } = require('./util/logger');
+const { removeWorktree } = require('./util/worktree');
 
 const DEFAULT_DEPS_TIMEOUT_MS = 120000;
 
@@ -494,7 +495,9 @@ async function runDepsCheck({ repoPath, baseSha, headSha, filesAll, config, run,
   // clean env.
   const cleanEnv = buildCleanEnv();
   const addWorktree = async (dir, sha) => {
-    await runFn(`git worktree remove --force "${dir}" || true`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
+    // This check is advisory, so a leftover folder that will not delete skips it, not the whole run.
+    try { await removeWorktree({ dir, repoPath, env: cleanEnv, run: runFn }); }
+    catch (e) { logger.warn(`deps worktree: ${e.message}`); return false; }
     const add = await runFn(`git worktree add --detach --force "${dir}" ${sha}`, { cwd: repoPath, env: cleanEnv, timeoutMs: cap });
     return Boolean(add && add.code === 0);
   };
@@ -560,11 +563,11 @@ async function runDepsCheck({ repoPath, baseSha, headSha, filesAll, config, run,
     return buildDepsRow({ candidates, suppressed, preExisting, couplingLines });
   } finally {
     if (headAdded) {
-      try { await runFn(`git worktree remove --force "${worktreeHead}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 }); }
+      try { await removeWorktree({ dir: worktreeHead, repoPath, env: cleanEnv, run: runFn }); }
       catch (e) { logger.warn(`deps head worktree teardown: ${e.message}`); }
     }
     if (baseAdded) {
-      try { await runFn(`git worktree remove --force "${worktreeBase}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 }); }
+      try { await removeWorktree({ dir: worktreeBase, repoPath, env: cleanEnv, run: runFn }); }
       catch (e) { logger.warn(`deps base worktree teardown: ${e.message}`); }
     }
     cleanupScratch();
