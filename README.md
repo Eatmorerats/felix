@@ -80,7 +80,7 @@ the higher of the last pull request merged into the same base branch (its final 
 request's own earlier passing runs, the line becomes a flag:
 
 ```
-- ⚠️ **Fewer tests ran:** 1,180 now, 1,240 in pull request number 120, the last one merged with a count. That is 60 fewer. Someone should confirm they were meant to go.
+- ⚠️ **Fewer tests ran:** 1,180 now (65 skipped), 1,240 in pull request number 120, the last one merged with a count. That is 60 fewer. Someone should confirm they were meant to go.
 ```
 
 - Counting works for **vitest, jest and pytest**. Any other test command reads "not counted".

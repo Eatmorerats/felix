@@ -118,7 +118,7 @@ function testLines(comparison) {
   }
   if (state === 'not_counted') return ['**Tests run:** not counted. The test command prints no total Felix can read.'];
   if (state === 'fell' && counted && hasBase) {
-    return [`⚠️ **Fewer tests ran:** ${num(ran)} now, ${num(baseline.ran)} in ${where(baseline)}. `
+    return [`⚠️ **Fewer tests ran:** ${num(ran)} now${skipped ? ` (${num(skipped)} skipped)` : ''}, ${num(baseline.ran)} in ${where(baseline)}. `
       + `That is ${num(baseline.ran - ran)} fewer. ${explainedBy
         ? `${upper(where(explainedBy))}, had ${num(explainedBy.ran)}, so that merge may be the reason.`
         : 'Someone should confirm they were meant to go.'}`];

@@ -5343,7 +5343,7 @@ test('install-browser.sh: pinned, scripts off, clean environment, a failure only
 // ── Base freshness: the merged sandbox, the "Felix base" check, and the push sentinel ─────────
 
 const { execFileSync } = require('child_process');
-const { run: execRunForTest } = require('../src/engine/util/exec');
+const { run: execRunForTest, MAX_CAPTURE } = require('../src/engine/util/exec');
 const { runBaseSentinel, publishBaseCheck, CHECK_NAME: BASE_CHECK } = require('../src/engine/base-sentinel');
 
 /**
@@ -6230,7 +6230,9 @@ atest('run() keepLine: drops an endless line, caps length and count, and changes
   assert.strictEqual(r.keptLines[0], 'b'.repeat(500), 'the 300 KB line is dropped, the next one cut to 500');
   const plain = await runScript(body);
   assert.ok(!('keptLines' in plain));
-  for (const k of ['stdout', 'stderr', 'combined', 'code']) assert.strictEqual(plain[k], r[k], k);
+  assert.strictEqual(plain.code, r.code);
+  // Past the cap the length depends on how the OS cut the output up, with or without keepLine.
+  for (const k of ['stdout', 'stderr', 'combined']) assert.ok(plain[k].slice(0, MAX_CAPTURE) === r[k].slice(0, MAX_CAPTURE), k);
 });
 
 atest('runTier1: the test row is counted even when the summary prints after 200 KB', async () => {
@@ -6278,7 +6280,7 @@ const thisPr = (ran) => ({ ran, source: 'this_pr', prNumber: 7 });
 const linesFor = (row, earlier) => testLines(compareTests({ row, earlier }));
 
 test('a fall, no fall, a vanished count and no earlier count each read plainly', () => {
-  assert.deepStrictEqual(linesFor(testRow(1180), [merged(1240)]), ['⚠️ **Fewer tests ran:** 1,180 now, 1,240 in pull request number 120, the last one merged with a count. That is 60 fewer. Someone should confirm they were meant to go.']);
+  assert.deepStrictEqual(linesFor(testRow(1180), [merged(1240)]), ['⚠️ **Fewer tests ran:** 1,180 now (5 skipped), 1,240 in pull request number 120, the last one merged with a count. That is 60 fewer. Someone should confirm they were meant to go.']);
   assert.deepStrictEqual(linesFor(testRow(1240), [merged(1238)]), ['**Tests run:** 1,240 ran, 5 skipped. No fewer than the 1,238 in pull request number 120, the last one merged with a count.']);
   assert.deepStrictEqual(linesFor(testRow(1240), []), ['**Tests run:** 1,240 ran, 5 skipped. No earlier count found to compare with.']);
   assert.deepStrictEqual(linesFor(testRow(null), []), ['**Tests run:** not counted. The test command prints no total Felix can read.']);
@@ -6297,17 +6299,17 @@ test('the baseline is the higher count, merged wins a tie, and no "#number" is e
 test('a comparison that never happened says so, and a run of nothing is flagged even with nothing to compare', () => {
   const lines = (row, earlier, unread) => testLines(compareTests({ row, earlier, unread }));
   assert.deepStrictEqual(lines(testRow(600), [], true), ['**Tests run:** 600 ran, 5 skipped. Not compared: Felix could not read the earlier runs this time.']);
-  assert.match(lines(testRow(600), [thisPr(1240)], true)[0], /Fewer tests ran:\*\* 600 now, 1,240 in an earlier run/);
+  assert.match(lines(testRow(600), [thisPr(1240)], true)[0], /Fewer tests ran:\*\* 600 now \(5 skipped\), 1,240 in an earlier run/);
   for (const unread of [true, false]) {
     assert.deepStrictEqual(lines(testRow(0), [], unread), ['⚠️ **No tests ran:** the test command passed, but it counted 0 tests run and 5 skipped. Someone should confirm the tests still run.']);
   }
   assert.match(lines(testRow(0), [merged(0)])[0], /No tests ran/);
-  assert.match(lines(testRow(0), [merged(3)])[0], /Fewer tests ran:\*\* 0 now, 3 in/);
+  assert.match(lines(testRow(0), [merged(3)])[0], /Fewer tests ran:\*\* 0 now \(5 skipped\), 3 in/);
 });
 
 test('short against this PR’s own past but not against the last merge: the merge is named as a likely reason', () => {
   const [line] = linesFor(testRow(1180), [thisPr(1240), merged(1180, 130)]);
-  assert.strictEqual(line, '⚠️ **Fewer tests ran:** 1,180 now, 1,240 in an earlier run of this pull request. That is 60 fewer. Pull request number 130, the last one merged with a count, had 1,180, so that merge may be the reason.');
+  assert.strictEqual(line, '⚠️ **Fewer tests ran:** 1,180 now (5 skipped), 1,240 in an earlier run of this pull request. That is 60 fewer. Pull request number 130, the last one merged with a count, had 1,180, so that merge may be the reason.');
   assert.ok(!/may be the reason/.test(linesFor(testRow(1100), [thisPr(1240), merged(1180)])[0]), 'short against both');
 });
 
@@ -6354,12 +6356,13 @@ test('render adds exactly one time line and the test line to the report card', (
   assert.match(render({ ...RENDER_BASE, testComparison: compareTests({ row: testRow(3) }) }), /\n- 🔢 \*\*Tests run:\*\* 3 ran/);
 });
 
-test('render is byte-identical without the new arguments, and SKIPPED or unrun checks print neither', () => {
+test('render is byte-identical without the new arguments, and a run that executed nothing prints no time', () => {
   const plain = render(RENDER_BASE);
   assert.strictEqual(render({ ...RENDER_BASE, timings: undefined, testComparison: undefined }), plain);
   assert.ok(!/Where the time went|Tests run|Fewer tests/.test(plain));
-  const skipped = render({ ...RENDER_BASE, verdict: 'SKIPPED', timings: TIMINGS, testComparison: FALL });
-  assert.strictEqual(skipped, render({ ...RENDER_BASE, verdict: 'SKIPPED' }));
+  const skipped = { ...RENDER_BASE, verdict: 'SKIPPED' };
+  assert.strictEqual(render({ ...skipped, tier1: [], timings: TIMINGS }), render({ ...skipped, tier1: [] }));
+  assert.match(render({ ...skipped, timings: TIMINGS }), /Where the time went/, 'pre-flight runs the checks on a docs-only change too');
   const unrun = [{ name: 'test', tier: 1, status: 'skip', hard: true, detail: 'install failed', output: '' }];
   assert.ok(!/Where the time went/.test(render({ ...RENDER_BASE, tier1: unrun, timings: TIMINGS })));
 });
@@ -6374,7 +6377,7 @@ test('formatPreflight prints both facts as plain lines with an icon and words', 
   assert.match(out, /\ntests      ⚠️ Fewer tests ran: 1,180 now/);
   assert.ok(!out.includes('**'));
   assert.match(formatPreflight({ ...result, testComparison: compareTests({ row: testRow(3) }) }), /\ntests      🔢 3 ran, 5 skipped\./);
-  assert.ok(!/\ntime |\ntests /.test(formatPreflight({ ...result, verdict: 'SKIPPED' })));
+  assert.ok(!/\ntime |\ntests /.test(formatPreflight({ ...result, tier1: [], testComparison: null })));
 });
 
 atest('pre-flight times the test copy and the judge, counts tests, and compares with nothing', async () => {
@@ -6466,7 +6469,7 @@ async function factRun(history, { otherPRs = {}, earlierFails } = {}) {
 atest('run(): a fall is shown, stored with the row, and changes nothing that decides', async () => {
   const fall = await factRun([stored(5, 1240)], { otherPRs: { 5: mergedPR(5) } });
   const same = await factRun([]);
-  assert.match(fall.result.body, /⚠️ \*\*Fewer tests ran:\*\* 1,180 now, 1,240 in pull request number 5, the last one merged with a count/);
+  assert.match(fall.result.body, /⚠️ \*\*Fewer tests ran:\*\* 1,180 now \(5 skipped\), 1,240 in pull request number 5, the last one merged with a count/);
   assert.match(same.result.body, /1,180 ran, 5 skipped\. No earlier count/);
   assert.match(fall.result.body, /Where the time went:\*\* /);
   for (const key of ['verdict', 'required_to_pass', 'gate']) assert.deepStrictEqual(fall.result[key], same.result[key], key);
@@ -6493,11 +6496,29 @@ atest('run(): an unmerged PR and a non-final head are ignored', async () => {
   assert.match(run.result.body, /No fewer than the 1,100 in pull request number 4, the last one merged with a count\./);
 });
 
+atest('listMergedPRs reads on past closed-but-unmerged pages, and never calls a cut-off list empty', async () => {
+  const real = globalThis.fetch;
+  const pages = async (list) => {
+    globalThis.fetch = async (url) => {
+      const page = Number(new URL(String(url)).searchParams.get('page'));
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => list[page - 1] || [] };
+    };
+    return createGitHub('t').listMergedPRs('o', 'r', 'main');
+  };
+  const unmerged = Array(100).fill({ number: 1, merged_at: null });
+  try {
+    const got = await pages([unmerged, [{ number: 8, merged_at: '2026-01-01T00:00:00Z' }, { number: 9, merged_at: '2026-01-03T00:00:00Z' }]]);
+    assert.deepStrictEqual(got.map((p) => p.number), [9, 8]);
+    assert.deepStrictEqual(await pages([[]]), []);
+    await assert.rejects(pages([unmerged, unmerged, unmerged]), /Found only 0 merged/);
+  } finally { globalThis.fetch = real; }
+});
+
 atest('run(): the last merge decides, not the last run, however many other PRs ran since', async () => {
   // 3 ran after 4 did, but 4 merged after 3. Then 40 runs of PRs still open.
   const busy = Array.from({ length: 40 }, (_, i) => stored(50 + (i % 9), 9000, { at: 10 + i }));
   const run = await factRun([stored(3, 1300, { at: 9 }), stored(4, 1240, { at: 2 }), ...busy], { otherPRs: { 3: mergedPR(3), 4: mergedPR(4) } });
-  assert.match(run.result.body, /1,180 now, 1,240 in pull request number 4,/);
+  assert.match(run.result.body, /1,180 now \(5 skipped\), 1,240 in pull request number 4,/);
 });
 
 atest('run(): a down store or a down GitHub never crashes the run, and never reads as nothing to compare', async () => {

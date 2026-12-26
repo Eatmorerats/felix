@@ -74,11 +74,11 @@ function renderFreeze(freeze) {
 }
 
 /**
- * The two information-only facts about a run, shared with pre-flight's plain output. A skipped
- * run gets neither, and a time is only worth giving when some check actually ran.
+ * The two information-only facts about a run, shared with pre-flight's plain output. A time is
+ * only worth giving when some check actually ran: a skipped pull request runs none in CI, while
+ * pre-flight still runs them all.
  */
-function runFacts({ verdict, tier1, timings, totalMs, testComparison }) {
-  if (verdict === 'SKIPPED') return { time: null, tests: [] };
+function runFacts({ tier1, timings, totalMs, testComparison }) {
   const ran = (tier1 || []).some((c) => c && (c.status === 'pass' || c.status === 'fail'));
   return {
     time: ran ? timeLine({ entries: timings, totalMs }) : null,
@@ -95,7 +95,7 @@ function render({ verdict, cause, spec, tier1, tier3, required_to_pass, meta, no
   L.push('');
   // The report card sits above every table and takes nothing from the PR author's text.
   L.push(...buildSummary({ verdict, cause, spec, tier1, tier3 }));
-  const facts = runFacts({ verdict, tier1, timings, totalMs: meta && meta.durationMs, testComparison });
+  const facts = runFacts({ tier1, timings, totalMs: meta && meta.durationMs, testComparison });
   if (facts.time) L.push(`- ⏱️ **Where the time went:** ${facts.time}`);
   for (const t of facts.tests) L.push(t.startsWith('⚠️') ? `- ${t}` : `- 🔢 ${t}`);
   L.push('');

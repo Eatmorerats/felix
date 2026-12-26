@@ -130,7 +130,7 @@ async function fetchEarlierTests({ repo, prNumber, headShas = [] }, env = proces
       .select('pr_number, head_sha, created_at, tier1_results')
       .eq('repo', repo))
       .order('created_at', { ascending: false })
-      .limit(50);
+      .limit(100);
     if (error) throw new Error(error.message);
     const rows = [];
     for (const r of data || []) {

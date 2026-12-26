@@ -25,7 +25,7 @@ function lineWatcher(keepLine, kept) {
   let overlong = false;
   const offer = () => {
     const line = pending.replace(/\r$/, '');
-    if (!overlong && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.slice(0, MAX_KEPT_CHARS));
+    if (!overlong && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim().slice(0, MAX_KEPT_CHARS));
     pending = '';
     overlong = false;
   };
