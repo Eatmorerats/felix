@@ -99,7 +99,9 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
 
     /**
      * The pull requests merged into one base branch most recently, newest merge first. GitHub can
-     * only sort by last update, so this reads on until it has enough merges or runs out.
+     * only sort by last update, and a comment on an old one moves it up. Nothing on a later page was
+     * merged after the last update on this one, so once every merge kept is at least that new, no
+     * unread page can hold a newer one.
      */
     async listMergedPRs(owner, repo, base, max = 10) {
       const merged = [];
@@ -107,12 +109,13 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
         const batch = await gh(`/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`);
         if (!batch) throw new Error(`Could not list merged pull requests for ${owner}/${repo} (not found, or no access).`);
         merged.push(...batch.filter((pr) => pr && pr.merged_at));
-        if (batch.length < 100 || merged.length >= max) {
-          return merged.sort((a, b) => String(b.merged_at).localeCompare(String(a.merged_at))).slice(0, max);
-        }
+        const newest = [...merged].sort((a, b) => Date.parse(b.merged_at) - Date.parse(a.merged_at)).slice(0, max);
+        if (batch.length < 100) return newest;
+        const readBackTo = Date.parse((batch[batch.length - 1] || {}).updated_at); // NaN compares false: read on
+        if (newest.length >= max && Date.parse(newest[max - 1].merged_at) >= readBackTo) return newest;
       }
-      // 300 closed pull requests and hardly a merge among them: say so, not "there are none".
-      throw new Error(`Found only ${merged.length} merged pull requests into ${base} in the last 300 closed.`);
+      // A partial list could name the wrong pull request as the last one merged, so say so instead.
+      throw new Error(`Could not tell which pull requests merged into ${base} last from the 300 closed ones updated most recently.`);
     },
 
     /** The latest check run of one name on a commit, or null when there is none. */

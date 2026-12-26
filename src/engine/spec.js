@@ -69,10 +69,11 @@ function extractCriteria(text = '') {
     const line = raw.trim();
     const wasOpen = open;
     open = false;
-    // Indented under an item that is still open: more of that item, even when it is all bold and
-    // would otherwise read as a heading.
+    // Indented under an item that is still open: more of that item. An all-bold line needs two
+    // spaces or a tab, since a heading is often typed with one stray space before it.
     const more = wasOpen && /^\s/.test(raw);
-    if (/^#{1,6}\s/.test(line) || (!more && /^\*\*.+\*\*:?$/.test(line))) {
+    const wellIn = more && /^(?: {2}|\t)/.test(raw);
+    if (/^#{1,6}\s/.test(line) || (!wellIn && /^\*\*.+\*\*:?$/.test(line))) {
       inSection = CRITERIA_HEADING.test(line);
       if (CRITERIA_HEADING.test(line)) sawAnyHeading = true;
       continue;
