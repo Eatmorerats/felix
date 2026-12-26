@@ -7,6 +7,8 @@
 
 const { version: PKG_VERSION } = require('../../package.json'); // single-source the version fallback
 const { buildSummary, notRunHeadline } = require('./summary');
+const { timeLine } = require('./timing');
+const { testLines } = require('./test-count');
 
 const BADGE = {
   'VERIFIED': '✅ **VERIFIED**',
@@ -71,7 +73,20 @@ function renderFreeze(freeze) {
   return L;
 }
 
-function render({ verdict, cause, spec, tier1, tier3, required_to_pass, meta, note, freeze }) {
+/**
+ * The two information-only facts about a run, shared with pre-flight's plain output. A skipped
+ * run gets neither, and a time is only worth giving when some check actually ran.
+ */
+function runFacts({ verdict, tier1, timings, totalMs, testComparison }) {
+  if (verdict === 'SKIPPED') return { time: null, tests: [] };
+  const ran = (tier1 || []).some((c) => c && (c.status === 'pass' || c.status === 'fail'));
+  return {
+    time: ran ? timeLine({ entries: timings, totalMs }) : null,
+    tests: testComparison ? testLines(testComparison) : [],
+  };
+}
+
+function render({ verdict, cause, spec, tier1, tier3, required_to_pass, meta, note, freeze, timings, testComparison }) {
   const L = [];
   // The not-run count rides on the heading line itself, so the first thing anyone reads (and the
   // first line of a notification) says it, even when the badge alone looks calm.
@@ -80,6 +95,9 @@ function render({ verdict, cause, spec, tier1, tier3, required_to_pass, meta, no
   L.push('');
   // The report card sits above every table and takes nothing from the PR author's text.
   L.push(...buildSummary({ verdict, cause, spec, tier1, tier3 }));
+  const facts = runFacts({ verdict, tier1, timings, totalMs: meta && meta.durationMs, testComparison });
+  if (facts.time) L.push(`- ⏱️ **Where the time went:** ${facts.time}`);
+  for (const t of facts.tests) L.push(t.startsWith('⚠️') ? `- ${t}` : `- 🔢 ${t}`);
   L.push('');
   if (note) {
     L.push(`> ${note}`);
@@ -161,4 +179,4 @@ function renderError({ error, meta }) {
   ].join('\n');
 }
 
-module.exports = { render, renderError, renderFreeze, BADGE };
+module.exports = { render, renderError, renderFreeze, runFacts, BADGE };

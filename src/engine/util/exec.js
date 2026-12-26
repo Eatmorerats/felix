@@ -7,16 +7,55 @@
  */
 
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 
 const MAX_CAPTURE = 200 * 1024; // 200 KB per stream, then truncate
+const MAX_LINE = 64 * 1024;     // an unfinished line longer than this is dropped
+const MAX_KEPT_CHARS = 500;
+const MAX_KEPT_LINES = 51;      // one more than test-count.js accepts, so it can say "too many"
+
+/**
+ * Watch one stream line by line for the lines `keepLine` wants. A test runner prints its totals
+ * LAST, and the capture above keeps only the FIRST 200 KB, so they have to be picked out as the
+ * output arrives.
+ */
+function lineWatcher(keepLine, kept) {
+  const decoder = new StringDecoder('utf8');
+  let pending = '';
+  let overlong = false;
+  const offer = () => {
+    const line = pending.replace(/\r$/, '');
+    if (!overlong && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.slice(0, MAX_KEPT_CHARS));
+    pending = '';
+    overlong = false;
+  };
+  const add = (text) => {
+    if (!overlong) pending += text;
+    if (pending.length > MAX_LINE) { pending = ''; overlong = true; }
+  };
+  return {
+    write(buf) {
+      const parts = decoder.write(buf).split('\n');
+      for (let i = 0; i < parts.length - 1; i++) { add(parts[i]); offer(); }
+      add(parts[parts.length - 1]);
+    },
+    end() {
+      add(decoder.end());
+      if (pending) offer();
+    },
+  };
+}
 
 /**
  * Run `command` (a shell string) in `cwd`.
  *
+ * With `keepLine`, the result also has `keptLines`: the matching lines from anywhere in the
+ * output, including past the capture limit.
+ *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
- *   stderr:string, combined:string, timedOut:boolean, durationMs:number}>}
+ *   stderr:string, combined:string, timedOut:boolean, durationMs:number, keptLines?:string[]}>}
  */
-function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 120000 } = {}) {
+function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 120000, keepLine } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     let stdout = '';
@@ -44,6 +83,13 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
     child.stdout.on('data', (d) => cap(d, false));
     child.stderr.on('data', (d) => cap(d, true));
 
+    const kept = [];
+    const watchers = keepLine ? [child.stdout, child.stderr].map((stream) => {
+      const watcher = lineWatcher(keepLine, kept);
+      stream.on('data', (d) => watcher.write(d));
+      return watcher;
+    }) : [];
+
     const timer = setTimeout(() => {
       timedOut = true;
       try {
@@ -61,6 +107,7 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      for (const watcher of watchers) watcher.end();
       const combined = (stdout + (stderr ? `\n${stderr}` : '')).trim();
       resolve({
         code,
@@ -70,6 +117,7 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
         combined,
         timedOut,
         durationMs: Date.now() - started,
+        ...(keepLine ? { keptLines: kept } : {}),
       });
     };
 

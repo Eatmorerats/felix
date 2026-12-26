@@ -113,6 +113,43 @@ async function fetchPriorRuns({ repo, prNumber }, env = process.env) {
   }
 }
 
+/**
+ * Earlier test counts, for the "Fewer tests ran" line: this PR's runs and other PRs' runs,
+ * newest first. Best-effort like logVerdict, because the line is information only.
+ *
+ * The counts are read out of the stored tier1_results, so there is no column of their own.
+ */
+async function fetchEarlierTests({ repo, prNumber }, env = process.env) {
+  const none = { available: false, rows: [] };
+  const supabase = client(env);
+  if (!supabase) return none;
+  try {
+    const query = (which) => supabase
+      .from('felix_verdicts')
+      .select('pr_number, head_sha, created_at, tier1_results')
+      .eq('repo', repo)[which]('pr_number', prNumber)
+      .order('created_at', { ascending: false })
+      .limit(30);
+    const rows = [];
+    for (const { data, error } of [await query('eq'), await query('neq')]) {
+      if (error) {
+        logger.warn(`fetchEarlierTests failed: ${error.message}`);
+        return none;
+      }
+      for (const r of data || []) {
+        const test = Array.isArray(r.tier1_results) && r.tier1_results.find((c) => c && c.name === 'test');
+        const ran = test && test.status === 'pass' && test.tests ? test.tests.ran : null;
+        if (!Number.isInteger(ran) || ran < 0) continue;
+        rows.push({ prNumber: r.pr_number, headSha: r.head_sha, createdAt: r.created_at, ran });
+      }
+    }
+    return { available: true, rows };
+  } catch (e) {
+    logger.warn(`fetchEarlierTests error: ${e.message}`);
+    return none;
+  }
+}
+
 /** Record the post-merge outcome (clean | defect) on a PR's verdict rows. */
 async function recordOutcome({ repo, prNumber, outcome }, env = process.env) {
   const supabase = client(env);
@@ -161,4 +198,4 @@ async function fetchVerdicts({ repo } = {}, env = process.env) {
   }
 }
 
-module.exports = { logVerdict, recordOutcome, fetchVerdicts, fetchPriorRuns };
+module.exports = { logVerdict, recordOutcome, fetchVerdicts, fetchPriorRuns, fetchEarlierTests };

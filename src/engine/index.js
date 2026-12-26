@@ -30,7 +30,9 @@ const {
 } = require('./freeze');
 const { render, renderError } = require('./comment');
 const { checkTitle } = require('./summary');
-const { logVerdict, fetchPriorRuns } = require('./log');
+const { logVerdict, fetchPriorRuns, fetchEarlierTests } = require('./log');
+const { LABELS, createClock } = require('./timing');
+const { compareTests } = require('./test-count');
 const { preloadOptional, armModuleLock } = require('./preload');
 
 /**
@@ -157,6 +159,39 @@ async function publishRefusal({ gh, owner, repo, headSha, reason, post, dryRun, 
     logger.warn(`could not publish the refusal check run (a stale check on ${String(headSha).slice(0, 7)} may still show green): ${e.message}`);
     return false;
   }
+}
+
+/**
+ * The earlier test counts this run is compared with: every counted run of this PR, and the final
+ * run of the newest PR merged into the same base branch. Never throws: the line it feeds is
+ * information only.
+ */
+async function findEarlierTests({ gh, owner, repo, number, baseRef, env }) {
+  const earlier = [];
+  try {
+    const { rows } = await fetchEarlierTests({ repo: `${owner}/${repo}`, prNumber: number }, env);
+    const others = [];
+    for (const r of rows) {
+      if (r.prNumber === number) earlier.push({ ran: r.ran, source: 'this_pr', prNumber: number });
+      else others.push(r);
+    }
+    const asked = new Map();
+    for (const r of others) {
+      if (!asked.has(r.prNumber)) {
+        if (asked.size === 5) continue;
+        asked.set(r.prNumber, await gh.getPR(owner, repo, r.prNumber));
+      }
+      const pr = asked.get(r.prNumber);
+      // Its final run: the commit that was on the PR when it merged.
+      if (pr && pr.merged_at && pr.base && pr.base.ref === baseRef && pr.head && pr.head.sha === r.headSha) {
+        earlier.push({ ran: r.ran, source: 'merged', prNumber: r.prNumber });
+        break;
+      }
+    }
+  } catch (e) {
+    logger.warn(`could not look up earlier test counts: ${e.message}`);
+  }
+  return earlier;
 }
 
 /**
@@ -338,8 +373,14 @@ async function run(opts) {
     logger.info(`judge budget: attempt ${attempts.used + 1} of ${attempts.limit}${pinned ? ` · spec pin ${pinned.slice(0, 12)}` : ''}`);
   }
 
+  // Earlier test counts, read before any PR code runs.
+  const earlierTests = prior.available
+    ? await findEarlierTests({ gh, owner, repo, number, baseRef: pr.base.ref, env })
+    : [];
+
   // (5) Sandbox.
   logger.step(5, 'preparing sandbox');
+  const clock = createClock();
   let sandbox;
   let tier1 = [];
   let installFailed = false;
@@ -359,10 +400,10 @@ async function run(opts) {
   armModuleLock();
 
   try {
-    sandbox = await createSandbox({
+    sandbox = await clock.time(LABELS.sandbox, async () => createSandbox({
       repoPath, headSha, prNumber: number, baseRef: pr.base.ref,
       baseSha: await liveBaseSha(), token: env.GITHUB_TOKEN,
-    });
+    }));
     logger.info(`testing against ${pr.base.ref} @${sandbox.testedBaseSha.slice(0, 7)}${sandbox.baseAhead ? ' (merged in)' : ' (already in the PR)'}`);
     // Resolved, not joined: workdir is base-sourced now, but the sandbox is a worktree of PR
     // content, so the directory it names can be a symlink the PR planted. Throws on escape —
@@ -380,7 +421,7 @@ async function run(opts) {
     const t1 = await runTier1({
       cwd, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config, files: triage.behavioral,
       repoPath, baseSha: pr.base.sha, headSha, filesAll: files,
-      secretsAtHead: true,
+      secretsAtHead: true, clock,
     });
     tier1 = t1.results;
     installFailed = t1.installFailed;
@@ -406,7 +447,7 @@ async function run(opts) {
       if (judge) {
         judgeStatus.attempted = true;
         try {
-          tier3 = await judge({ prTitle: pr.title, criteria: spec.criteria, diff, tier1 });
+          tier3 = await clock.time(LABELS.judge, () => judge({ prTitle: pr.title, criteria: spec.criteria, diff, tier1 }));
         } catch (e) {
           logger.warn(`judge error: ${e.message}`);
           judgeStatus.error = e.message;
@@ -431,6 +472,8 @@ async function run(opts) {
 
   const result = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
     verdictObj, spec, tier1, tier3, diff, gating, labels, judgeStatus,
+    timings: clock.entries(),
+    testComparison: compareTests({ row: tier1.find((c) => c && c.name === 'test'), earlier: earlierTests }),
     // `attempted` is folded in so the comment can say "run k of N" counting THIS run, without
     // re-deriving from a judgeStatus the renderer would otherwise have to interpret.
     freezeState: { pinned, drift: specDrift, attempts, available: prior.available, attempted: judgeStatus.attempted } });
@@ -470,7 +513,7 @@ async function run(opts) {
   return result;
 }
 
-async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env, verdictObj, spec, tier1, tier3, gating, labels, judgeStatus, freezeState }) {
+async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env, verdictObj, spec, tier1, tier3, gating, labels, judgeStatus, freezeState, timings = [], testComparison = null }) {
   meta.durationMs = Date.now() - started;
   // `cause` is what lets an INSUFFICIENT EVIDENCE gate distinguish the lanes a PR can
   // drive (broken install, no criteria, fork, an induced judge error) from the one it
@@ -480,7 +523,7 @@ async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, 
   const note = verdictObj.verdict === 'SKIPPED' ? verdictObj.reason : undefined;
   let body = render({
     verdict: verdictObj.verdict, cause: verdictObj.cause, spec, tier1, tier3,
-    required_to_pass: verdictObj.required_to_pass, meta, note, freeze: freezeState,
+    required_to_pass: verdictObj.required_to_pass, meta, note, freeze: freezeState, timings, testComparison,
   });
   if (gateResult.blocks) {
     body += '\n\n> 🚫 **Gating:** this verdict is configured to block — it blocks merge when the "Felix verdict" check is marked Required in branch protection.';
@@ -564,7 +607,7 @@ async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, 
     reason: verdictObj.reason,
     gate: gateResult,
     configSource, detected,
-    spec, tier1, tier3, meta, body, comment, dryRun,
+    spec, tier1, tier3, meta, body, comment, dryRun, timings, testComparison,
   };
 }
 
