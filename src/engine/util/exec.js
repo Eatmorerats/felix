@@ -12,19 +12,21 @@ const { StringDecoder } = require('string_decoder');
 const MAX_CAPTURE = 200 * 1024; // 200 KB per stream, then truncate
 const MAX_LINE = 64 * 1024;     // an unfinished line longer than this is dropped
 const MAX_KEPT_LINES = 51;      // one more than test-count.js accepts, so it can say "too many"
+const MAX_FAILURE_LINES = 600;  // per stream
+const MAX_FAILURE_CHARS = 800;
 
 /**
- * Watch one stream line by line for the lines `keepLine` wants. A test runner prints its totals
+ * Watch one stream line by line for the lines somebody wants. A test runner prints its totals
  * LAST, and the capture above keeps only the FIRST 200 KB, so they have to be picked out as the
  * output arrives.
  */
-function lineWatcher(keepLine, kept) {
+function lineWatcher(offerLine) {
   const decoder = new StringDecoder('utf8');
   let pending = '';
   let overlong = false;
   const offer = () => {
     const line = pending.replace(/\r$/, '');
-    if (!overlong && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim());
+    if (!overlong) offerLine(line);
     pending = '';
     overlong = false;
   };
@@ -49,12 +51,13 @@ function lineWatcher(keepLine, kept) {
  * Run `command` (a shell string) in `cwd`.
  *
  * With `keepLine`, the result also has `keptLines`: the matching lines from anywhere in the
- * output, including past the capture limit.
+ * output, including past the capture limit. `keepFailure` does the same into `failureLines`, which
+ * has its own limit so that many failures cannot push the totals out.
  *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
- *   stderr:string, combined:string, timedOut:boolean, durationMs:number, keptLines?:string[]}>}
+ *   stderr:string, combined:string, timedOut:boolean, durationMs:number, keptLines?:string[], failureLines?:string[]}>}
  */
-function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 120000, keepLine } = {}) {
+function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 120000, keepLine, keepFailure } = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     let stdout = '';
@@ -83,8 +86,14 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
     child.stderr.on('data', (d) => cap(d, true));
 
     const kept = [];
-    const watchers = keepLine ? [child.stdout, child.stderr].map((stream) => {
-      const watcher = lineWatcher(keepLine, kept);
+    const failures = []; // one list per stream: the two arrive interleaved, and order matters here
+    const watchers = keepLine || keepFailure ? [child.stdout, child.stderr].map((stream) => {
+      const failed = [];
+      failures.push(failed);
+      const watcher = lineWatcher((line) => {
+        if (keepLine && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim());
+        if (keepFailure && failed.length < MAX_FAILURE_LINES && keepFailure(line)) failed.push(line.trim().slice(0, MAX_FAILURE_CHARS));
+      });
       stream.on('data', (d) => watcher.write(d));
       return watcher;
     }) : [];
@@ -117,6 +126,7 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
         timedOut,
         durationMs: Date.now() - started,
         ...(keepLine ? { keptLines: kept } : {}),
+        ...(keepFailure ? { failureLines: failures.flat() } : {}),
       });
     };
 

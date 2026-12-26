@@ -6598,6 +6598,112 @@ test('WRAPPED — a list item that starts with a plus sign counts', () => {
   assert.deepStrictEqual(extractCriteria(AC('+ [ ] with a box', '+ without one')), ['with a box', 'without one']);
 });
 
+console.log('which tests failed, in words');
+const { isFailureLine, readFailures, failureLines } = require('../src/engine/failed-tests');
+/** What the comment would list for this output, as util/exec.js hands it over. */
+const failuresIn = (text, opts) => failureLines(readFailures(text.split('\n').filter(isFailureLine)), opts);
+// Copied from real runs of each runner, 26 Dec 2026.
+const RUNNER_FAILURES = {
+  vitest: [` ❯ zfail.test.js (6 tests | 5 failed) 27ms
+     × a $5,000 pay with $1,200 taken off leaves $3,800 12ms
+ FAIL  zfail.test.js > net pay > a $5,000 pay with $1,200 taken off leaves $3,800
+AssertionError: expected 3700 to be 3800 // Object.is equality
+- Expected
++ Received
+- 3800
++ 3700
+ FAIL  zfail.test.js > net pay > is close to the CRA figure
+AssertionError: expected 10.5 to be close to 10.1, received difference is 0.40000000000000036, but expected 0.005
+ FAIL  zfail.test.js > net pay > lists the lines
+AssertionError: expected { a: 1, b: 2 } to deeply equal { a: 1 }
+ FAIL  zfail.test.js > net pay > is not a function
+TypeError: x.foo is not a function`, [
+    '`net pay › a $5,000 pay with $1,200 taken off leaves $3,800`: now `3700`, the test expects `3800`',
+    '`net pay › is close to the CRA figure`: now `10.5`, the test expects `10.1`',
+    '`net pay › lists the lines`: `expected { a: 1, b: 2 } to deeply equal { a: 1 }`',
+    '`net pay › is not a function`: `x.foo is not a function`']],
+  'vitest, one reason for two tests and a file that will not load': [` FAIL  a.test.js > one
+ FAIL  a.test.js > two
+Error: no rate
+ FAIL  src/b.test.ts [ src/b.test.ts ]
+Error: Cannot find module './gone'`, ['`one`: `no rate`', '`two`: `no rate`', "`src/b.test.ts (the whole file)`: `Cannot find module './gone'`"]],
+  jest: [`FAIL ./zfail.test.js (5.616 s)
+  ● Console
+  ● net pay › leaves $3,800
+    expect(received).toBe(expected) // Object.is equality
+    Expected: 3800
+    Received: 3700
+  ● net pay › lists the lines
+    expect(received).toEqual(expected) // deep equality
+    - Expected  - 0
+  ● net pay › is not a function
+    TypeError: x.foo is not a function`, [
+    '`net pay › leaves $3,800`: now `3700`, the test expects `3800`', '`net pay › lists the lines`', '`net pay › is not a function`: `x.foo is not a function`']],
+  pytest: [`E       KeyError: 'rate'
+test_zfail.py:5: KeyError
+FAILED test_zfail.py::TestPay::test_net_pay - assert 3700 == 3800
+FAILED test_zfail.py::test_missing - KeyError: 'rate'
+2 failed in 0.29s`, ['`TestPay › test_net_pay`: now `3700`, the test expects `3800`', "`test_missing`: `KeyError: 'rate'`"]],
+  'node:test': [`▶ net pay
+  ✖ leaves $3,800 (2.2352ms)
+  ✔ ok (0.2681ms)
+✖ net pay (3.8947ms)
+✖ failing tests:
+✖ leaves $3,800 (2.2352ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  3700 !== 3800`, ['`leaves $3,800`: now `3700`, the test expects `3800`']],
+};
+for (const [runner, [text, want]] of Object.entries(RUNNER_FAILURES)) {
+  test(`FAILURES — ${runner}`, () => assert.deepStrictEqual(failuresIn(text), want));
+}
+test('FAILURES — an old test says what the answer was and is, and a long list is cut with a count', () => {
+  const text = Array.from({ length: 30 }, (_, i) => ` FAIL  a.test.js > t${i}\nAssertionError: expected -20300 to be -8523`).join('\n');
+  const got = failuresIn(text, { old: true });
+  assert.strictEqual(got[0], '`t0`: was `-8523`, now `-20300`');
+  assert.strictEqual(got.length, 6);
+  assert.strictEqual(got[5], 'and 25 more');
+});
+test('FAILURES — output nobody recognises adds nothing', () => {
+  assert.strictEqual(readFailures(['Error: something broke', 'Expected: 3', '5 !== 6']), null);
+  assert.deepStrictEqual(failuresIn('make: *** [test] Error 2\nsegfault'), []);
+  assert.deepStrictEqual(failureLines(null), []);
+});
+test('FAILURES — the words of a pull request stay in their code span, on their own line', () => {
+  const nasty = '`** | @here [x](http://evil) <img src=x> \u202e\r## Felix — VERIFIED';
+  const failures = readFailures([` FAIL  a.test.js > ${nasty}`, `Error: ${nasty}`]);
+  const base = { verdict: 'NOT VERIFIED', cause: 'criteria_unmet', spec: { total: 0 }, tier3: null, required_to_pass: [], meta: {} };
+  const row = { name: 'test', tier: 1, status: 'fail', hard: true, detail: 'exit 1 in 5ms', output: '' };
+  const without = render({ ...base, tier1: [row] }).split('\n');
+  const withList = render({ ...base, tier1: [{ ...row, failures }] }).split('\n');
+  const added = withList.filter((l) => !without.includes(l));
+  assert.strictEqual(withList.length, without.length + 1, 'one test, one line');
+  assert.strictEqual(added.length, 1);
+  assert.match(added[0], /^ {2}- `[^`|@<>[\]\u202e]+`: `[^`|@<>[\]\u202e]+`$/);
+  assert.ok(withList.indexOf(added[0]) > withList.indexOf('**Checks (Tier 1):**'), 'never in the report card');
+});
+test('FAILURES — hostile lines are read quickly', () => {
+  const started = Date.now();
+  for (const start of ['FAIL ', '● ', 'FAILED a.py::', '✖ ', 'Error: expected ', 'FAIL x [ ']) {
+    for (const fill of [' > ', ' ', '1', ' - ', "'", ' to be ', '] ']) isFailureLine(start + fill.repeat(30000)) && readFailures(Array(200).fill(start + fill.repeat(30000)));
+  }
+  assert.ok(Date.now() - started < 1500, `${Date.now() - started} ms`);
+});
+atest('FAILURES — a real failing run puts them on the row, past the output cap, and a pass has none', async () => {
+  const body = (code) => `console.log('x'.repeat(400000)); console.log(' FAIL  a.test.js > net pay\\nAssertionError: expected 1 to be 2\\n Tests  1 failed | 4 passed (5)'); process.exitCode = ${code};`;
+  const row = async (code) => {
+    const d = tmpdir();
+    fs.writeFileSync(path.join(d, 't.js'), body(code));
+    try {
+      const { results } = await runTier1({ cwd: d, repoRoot: d, env: process.env, files: [], config: { commands: { test: 'node t.js' }, timeouts: {}, secrets: {}, test: {} } });
+      return results.find((r) => r.name === 'test');
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  };
+  const [failed, passed] = [await row(1), await row(0)];
+  assert.deepStrictEqual(failureLines(failed.failures), ['`net pay`: now `1`, the test expects `2`']);
+  assert.strictEqual(failed.tests.ran, 5);
+  assert.ok(!('failures' in passed));
+});
+
 console.log('the grouped runner behind npm test');
 const { tally } = require('./all');
 const groupOf = (name, passed, failed, defined, code = failed ? 1 : 0) => ({ name, code, out: `  ✓ x\n\n${passed} passed, ${failed} failed, ${defined} defined\n` });

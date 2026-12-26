@@ -21,14 +21,15 @@ const { notRunChecks } = require('./verdict');
 const MAX_LIST = 10;        // names shown per line before "and N more"
 const MAX_NAME_CHARS = 60;
 
-/** A route path or flow name, made safe to print inside a code span. */
-function code(raw) {
+/** Text from outside Felix, made safe to print inside a code span on one line. */
+function code(raw, max = MAX_NAME_CHARS) {
   const cleaned = String(raw == null ? '' : raw)
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '') // invisible, or reverse the text
     .replace(/[`|<>[\]@]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, MAX_NAME_CHARS);
+    .slice(0, max);
   return `\`${cleaned || '(unnamed)'}\``;
 }
 
@@ -270,4 +271,4 @@ function buildSummary({ verdict, cause, spec, tier1, tier3 } = {}) {
   return L;
 }
 
-module.exports = { buildSummary, notRunHeadline, checkTitle };
+module.exports = { buildSummary, notRunHeadline, checkTitle, code };
