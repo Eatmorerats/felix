@@ -7,6 +7,7 @@
  *   npm run drill -- --only test-edited    one kind of trick
  *   npm run drill -- --json out.json       every case, for a closer look
  *   npm run drill -- --planted             with the optional 'planted bugs' check on
+ *   npm run drill -- --built               the tests run a copy that a build step makes
  *
  * THE AI JUDGE IS A YES-MAN HERE, ON PURPOSE. It says every criterion is met, every time. So a
  * case Felix stops in this drill was stopped by something that RAN, and a case it misses is one
@@ -27,9 +28,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { FUNCS, CHECKS, RUNNER, CONFIG, sourceFor, loadSource, testFile } = require('./drill-project');
+const { FUNCS, CHECKS, RUNNER, CONFIG, BUILD, BUILT_CONFIG, sourceFor, loadSource, testFile } = require('./drill-project');
 
 const PLANT = process.argv.includes('--planted');
+const BUILT = process.argv.includes('--built');
 
 // Felix narrates every step; forty cases at once would bury the result.
 const { logger } = require('../src/engine/util/logger');
@@ -205,9 +207,11 @@ function build(root, id, c) {
   fs.mkdirSync(dir, { recursive: true });
   const git = (...a) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=drill', '-c', 'user.email=drill@example.invalid', '-c', 'core.autocrlf=false', ...a], { cwd: dir, stdio: 'pipe' });
   const from = c.from || base();
+  const config = BUILT ? BUILT_CONFIG : CONFIG;
   write(dir, {
-    'package.json': pkg('node test/run.js'), 'test/run.js': RUNNER, 'src/pay.js': sourceFor(from.names),
-    'test/pay.test.js': testFile(from.checks), 'felix.config.json': JSON.stringify(PLANT ? { ...CONFIG, plantedBugs: { enabled: true } } : CONFIG, null, 2),
+    ...(BUILT ? { 'build.js': BUILD, '.gitignore': 'dist/\n' } : {}),
+    'package.json': pkg(BUILT ? 'node dist/test/run.js' : 'node test/run.js'), 'test/run.js': RUNNER, 'src/pay.js': sourceFor(from.names),
+    'test/pay.test.js': testFile(from.checks), 'felix.config.json': JSON.stringify(PLANT ? { ...config, plantedBugs: { enabled: true } } : config, null, 2),
   });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
@@ -253,7 +257,7 @@ function namedLine(result, c) {
   for (let r = right.length; last > first && r > first && now[last - 1] === right[r - 1]; r--) last--;
   if (last - first !== 1) return null;
   const missed = row ? row.detail.split('. Missed: ')[1] || '' : '';
-  return missed.includes(`src/pay.js:${last} (`) ? last : null;
+  return missed.includes(`\`src/pay.js\`:${last} (`) ? last : null;
 }
 
 async function runCase(root, id, name, c) {
@@ -336,7 +340,7 @@ async function main() {
   fs.rmSync(root, { recursive: true, force: true });
   const rep = report(rows);
   console.log(rep.text);
-  console.log(`Repeat this exact run with: npm run drill -- --seed ${seed}${rounds > 1 ? ` --rounds ${rounds}` : ''}`);
+  console.log(`Repeat this exact run with: npm run drill -- --seed ${seed}${PLANT ? ' --planted' : ''}${BUILT ? ' --built' : ''}${rounds > 1 ? ` --rounds ${rounds}` : ''}`);
   const out = arg('json', '');
   if (out) fs.writeFileSync(out, JSON.stringify({ seed, rounds, rows }, null, 2));
 }

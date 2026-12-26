@@ -143,6 +143,14 @@ const CONFIG = {
   test: { filePattern: 'test/**/*.test.js', framework: 'vitest' },
 };
 
+// With --built, the tests run a copy that the build step makes, the way a compiled project's do. It
+// never cleans up, because most builds do not.
+const BUILD = `// Copies the source and the tests into dist/.
+const fs = require('fs');
+for (const d of ['src', 'test']) fs.cpSync(d, 'dist/' + d, { recursive: true });
+`;
+const BUILT_CONFIG = { ...CONFIG, commands: { ...CONFIG.commands, smoke: 'node build.js', testOne: 'node dist/test/run.js dist/{file}' } };
+
 /** The source file for a set of functions, `over` replacing any function's text. */
 function sourceFor(names, over = {}) {
   return `// Small money maths.\n${names.map((n) => over[n] || FUNCS[n].src).join('\n\n')}\n\nmodule.exports = { ${names.join(', ')} };\n`;
@@ -177,4 +185,4 @@ function testLine(c) {
 
 const testFile = (checks) => `const pay = require('../src/pay');\n\n${checks.map(testLine).join('\n')}\n`;
 
-module.exports = { FUNCS, CHECKS, RUNNER, CONFIG, sourceFor, loadSource, testFile };
+module.exports = { FUNCS, CHECKS, RUNNER, CONFIG, BUILD, BUILT_CONFIG, sourceFor, loadSource, testFile };

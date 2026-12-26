@@ -18,6 +18,7 @@ const { run, tail } = require('./util/exec');
 const { buildCleanEnv } = require('./util/env');
 const { wrapCommand } = require('./isolation');
 const { isFailureLine, readFailures } = require('./failed-tests');
+const { code } = require('./summary');
 
 const MAX_LISTED = 20;     // failing tests kept on a row
 const FAST_MS = 30000;     // a suite this quick is simply run again, whole
@@ -48,6 +49,18 @@ function changesBetween(root, oldSha) {
     changes.set(out[i + 1], { oldMode, newMode, oldSha: id(oldId), newSha: id(newId) });
   }
   return changes;
+}
+
+/** How big each blob is, in one git process and without reading any: sha -> bytes. A missing one throws. */
+function blobSizes(root, shas) {
+  const want = [...new Set(shas)];
+  if (!want.length) return new Map();
+  const lines = git(root, ['cat-file', '--batch-check'], `${want.join('\n')}\n`).toString('latin1').split('\n');
+  return new Map(want.map((sha, i) => {
+    const [, type, size] = lines[i].split(' ');
+    if (type !== 'blob') throw new Error(`git has no contents for ${sha.slice(0, 8)}`);
+    return [sha, Number(size)];
+  }));
 }
 
 /** The contents of many blobs in one git process: sha -> Buffer. A missing one throws. */
@@ -96,8 +109,11 @@ function testMatcher(pattern) {
 const inTestTree = (file, isTest) => isTest(file) || TEST_DIRS.test(file) || TEST_SETUP.test(file);
 
 // ── Words for the report ─────────────────────────────────────────────────────────────────────
-/** A file name safe to print in a comment. The pull request chose it, so no `@` to ping people with. */
-const shown = (file) => file.replace(/[^\w./+,=\- ]/g, '?').slice(0, 120);
+/**
+ * A file name for the comment. The pull request chose it, so it goes in a code span: it cannot become a
+ * link, ping anybody, or read as something Felix said.
+ */
+const shown = (file) => code(file, 120);
 
 function nameSome(names, max = 5) {
   const more = names.length > max ? ` and ${names.length - max} more` : '';
@@ -129,6 +145,17 @@ function oneFile(testOne, file, platform = process.platform) {
     out += (wrapped ? file : quote + file + quote) + parts[i];
   }
   return out;
+}
+
+/**
+ * What has to run before the tests, every time a file has changed: the setup step, then the build, in
+ * tier1.js's order. The tests may run a copy that one of them makes, and a copy left from last time
+ * would answer for the old files. Nothing after a failed one runs.
+ */
+function setupSteps({ preTest, smoke }, { timeouts, smokeMs }) {
+  return [[preTest, timeouts.testMs || 600000], [smoke, smokeMs || 60000]]
+    .filter(([cmd]) => (cmd || '').trim())
+    .map(([cmd, timeoutMs]) => ({ cmd, timeoutMs, first: true }));
 }
 
 /**
@@ -193,6 +220,6 @@ async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGo
 }
 
 module.exports = {
-  FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, rootFiles, testMatcher, inTestTree,
-  shown, nameSome, row, isPlain, oneFile, joinFailures, runSteps,
+  FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, blobSizes, rootFiles, testMatcher, inTestTree,
+  shown, nameSome, row, isPlain, oneFile, setupSteps, joinFailures, runSteps,
 };

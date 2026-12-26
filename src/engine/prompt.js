@@ -154,11 +154,11 @@ function clampRegion(text, label, capChars) {
 }
 
 /**
- * Checks that run after the pull request's own code has. That code could have rewritten the program
- * that decides whether they pass, so the judge is never shown a pass from one as if it were evidence.
- * A fail or a skip stays: neither is a point in the change's favour.
+ * Advice for a person, which must never change the verdict. The judge can, so it is not shown them,
+ * whatever they say. They also run after the pull request's own code, which could have rewritten the
+ * tests' runner to make either one pass, or skip.
  */
-const FORGEABLE = new Set(['old tests', 'planted bugs']);
+const NOT_FOR_THE_JUDGE = new Set(['old tests', 'planted bugs']);
 
 /**
  * @param {number} [maxPromptTokens] The seat budget the untrusted regions are sized against.
@@ -175,7 +175,7 @@ function buildPrompt({
   prTitle, criteria, diff, tier1: allChecks, adversarial = false, chunk = null,
   maxPromptTokens = DEFAULT_PROMPT_BUDGET_TOKENS,
 }) {
-  const tier1 = allChecks.filter((c) => !(FORGEABLE.has(c.name) && c.status === 'pass'));
+  const tier1 = allChecks.filter((c) => !NOT_FOR_THE_JUDGE.has(c.name));
   // NOT clamped, deliberately. An over-sized criteria set never reaches this function: it is
   // caught in buildSpec and blocks as `spec_too_large`, because grading a truncated spec and
   // reporting the result as complete is the bypass this whole design exists to refuse.

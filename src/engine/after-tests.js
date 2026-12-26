@@ -2,9 +2,9 @@
  * after-tests.js — the two checks that run the tests AGAIN with something changed, joined up for
  * tier1.js: "old tests" (old-tests.js) and "planted bugs" (planted-bugs.js).
  *
- * Both are advisory by construction. Every row is hard:false and none is `required`, and anything
- * that goes wrong in here becomes a "did not run" row rather than a crash, so neither can change a
- * verdict in either direction.
+ * Both are advice for a person and can never change a verdict. Every row is hard:false and none is
+ * `required`, anything that goes wrong in here becomes a "did not run" row rather than a crash, and
+ * prompt.js never shows either row to the AI judge, whatever it says.
  */
 
 const { resolveOldTests, resolvePlantedBugs } = require('./config');
@@ -51,9 +51,13 @@ function planReruns({ root, oldSha, headSha, config, files }) {
 /** Run whichever checks have a plan, old tests first. Only call this when the tests passed. */
 async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = [], clock = createClock(), ...rest }) {
   const c = config.commands || {};
+  const passed = (name) => earlier.some((r) => r.name === name && r.status === 'pass');
   const ctx = {
     ...rest, testMs, fast: testMs <= fastMs, timeouts: config.timeouts || {},
-    workdir: config.workdir, test: c.test, testOne: c.testOne, preTest: c.preTest,
+    workdir: config.workdir, test: c.test, testOne: c.testOne,
+    // The tests passed even if one of these failed, so a failed one is not something they need.
+    preTest: passed('preTest') ? c.preTest : '', smoke: passed('build/smoke') ? c.smoke : '',
+    smokeMs: config.smoke && config.smoke.timeoutMs,
   };
   const rows = [];
   let clean = true;
@@ -62,7 +66,6 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
   // planted bugs, which make time-outs likely, are not planted under docker at all.
   const docker = rest.isolation.mode === 'docker';
   const timedOut = docker && earlier.some((r) => r.timedOut);
-  ctx.more = Boolean(plans.planted && !plans.planted.skip && !docker);
   for (const [plan, name, start, label] of [
     [plans.old, oldTests.NAME, oldTests.runOldTests, LABELS.oldTests],
     [plans.planted, plantedBugs.NAME, plantedBugs.runPlantedBugs, LABELS.plantedBugs],
@@ -78,7 +81,7 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
       continue;
     }
     // Files left behind by the check before would be tested as if the pull request wrote them.
-    if (!clean) { rows.push(row(name, 'skip', 'did not run: files the last check changed could not be put back')); continue; }
+    if (!clean) { rows.push(row(name, 'skip', 'did not run: the last check could not put the folder back as it was')); continue; }
     try {
       const done = await clock.time(label, () => start(plan, ctx));
       clean = done.clean;

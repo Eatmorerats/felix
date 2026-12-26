@@ -6,7 +6,7 @@
  */
 
 const { version: PKG_VERSION } = require('../../package.json'); // single-source the version fallback
-const { buildSummary, notRunHeadline } = require('./summary');
+const { buildSummary, notRunHeadline, code } = require('./summary');
 const { timeLine } = require('./timing');
 const { testLines } = require('./test-count');
 const { failureLines } = require('./failed-tests');
@@ -136,9 +136,12 @@ function render({ verdict, cause, spec, tier1, tier3, required_to_pass, meta, no
       const lead = c.required && c.status !== 'pass' && c.status !== 'fail'
         ? '⚠️ DID NOT RUN'
         : (ICON[c.status] || '•');
-      L.push(`- ${lead} ${c.name}${hard} — ${c.detail}`);
+      // The one kind of row named after a file, which the pull request chose.
+      const name = c.name.startsWith('testOne: ') ? `testOne: ${code(c.name.slice(9), 120)}` : c.name;
+      L.push(`- ${lead} ${name}${hard} — ${c.detail}`);
       // The tests' own words, so they stay down here and out of the report card above.
-      if (c.status === 'fail') for (const line of failureLines(c.failures, { old: c.name === 'old tests' })) L.push(`  - ${line}`);
+      const failed = c.status === 'fail' ? failureLines(c.failures, { old: c.name === 'old tests' }) : [];
+      if (failed.length) L.push('  - As printed by the tests, not checked by Felix:', ...failed.map((line) => `    - ${line}`));
     }
     L.push('');
   }

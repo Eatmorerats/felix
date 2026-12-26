@@ -11,8 +11,11 @@
  * There is no row at all unless the change touched an existing test file or the way tests are run,
  * so an ordinary pull request looks exactly as it did before this check existed.
  *
- * What it cannot check: a test switched off in a test runner's settings, which it says when it sees
- * them edited, or in a script the test script calls, which it does not notice.
+ * A PASS HAS TO BE EARNED, because "it exited 0" is also what a command says when it never looked at
+ * these files. So each old test is then broken on purpose, and the command has to fail for it.
+ *
+ * What it cannot check: a test switched off in a test runner's settings, so when those were edited it
+ * never says pass, or in a file the test script calls, which it does not notice.
  */
 
 const fs = require('fs');
@@ -20,20 +23,28 @@ const os = require('os');
 const path = require('path');
 const { detect, merge, CONFIG_FILENAME } = require('./config');
 const { createSwap, SwapError } = require('./swap');
+const { breakFile } = require('./break-file');
+const { reached, reachedScriptChanged } = require('./npm-scripts');
 const {
-  MAX_ONE_FILES, isBlob, readBlobs, rootFiles, inTestTree, shown, nameSome, row, isPlain, oneFile, runSteps,
+  MAX_ONE_FILES, isBlob, readBlobs, rootFiles, inTestTree, shown, nameSome, row, isPlain, oneFile, setupSteps, runSteps,
 } = require('./rerun');
 const { logger } = require('./util/logger');
 
 const NAME = 'old tests';
 const MAX_TOTAL_MS = 600000;
+const MAX_BREAKS = 5; // runs spent on earning a pass
 // Said this way round so nobody reads it as the old tests being fine.
 const NOT_TWICE = "the old tests failed, but so do this change's own tests when run a second time in the same folder, so this check cannot tell anything";
 const TOO_SLOW = 'did not run: the whole suite is too slow to run twice';
 const OUT_OF_TIME = 'no answer: the time allowed for running the old tests ran out';
 
 // Files that say which tests run and how. Rolling them back could break an honest change.
-const RUNNER_SETTINGS = /(^|\/)((vitest|jest|playwright)\.config\.[^/]+|vitest\.workspace\.[^/]+|pytest\.ini)$/;
+const RUNNER_SETTINGS = /(^|\/)((vitest|jest|playwright)\.config\.[^/]+|vitest\.workspace\.[^/]+|pytest\.ini|tox\.ini|\.mocharc\.[^/]+)$/;
+// These hold other things too, so only the part about tests counts.
+const SHARED_SETTINGS = /(^|\/)(pyproject\.toml|setup\.cfg)$/;
+// Both settings and test support. An old one is put back like any other test file, but a new one stays.
+const CONFTEST = /(^|\/)conftest\.py$/;
+const PACKAGE_SETTINGS = ['jest', 'vitest', 'mocha', 'ava'];
 
 // Every file detect() looks at. Copied out of the old commit, so an old config that left the
 // commands to detection gives the commands it really gave.
@@ -71,34 +82,55 @@ const sameText = (a, b) => {
   return a.equals(b) || plain(a) === plain(b);
 };
 
-/** Did a script with "test" in its name change or go? Adding one is not a change. */
-function testScriptChanged(before, after) {
-  const now = after.scripts || {};
-  return Object.entries(before.scripts || {})
-    .some(([name, cmd]) => /test/i.test(name) && JSON.stringify(cmd) !== JSON.stringify(now[name]));
+/** The lines of a pyproject.toml or setup.cfg that are about pytest or tox, so a dependency bump is not. */
+function testSections(buf) {
+  let section = '';
+  return (buf ? buf.toString('utf8') : '').split(/\r?\n/).map((l) => l.trim()).filter((line) => {
+    // [tool.pytest.ini_options], and not ["a"] on a line of its own inside a list.
+    const header = line.match(/^\[\[?\s*([\w.:\- "']+?)\s*\]\]?\s*(#.*)?$/);
+    if (header && !/^["'][^"']*["']$/.test(header[1])) section = header[1].replace(/["'\s]/g, '');
+    if (!line || line.startsWith('#')) return false;
+    if (section === 'tool') return /^["']?(pytest|tox)\b/.test(line);
+    return /(^|[.:])(pytest|tox)([.:]|$)/.test(section) || (!section && /^tool\.["']?(pytest|tox)\b/.test(line));
+  }).join('\n');
+}
+
+/**
+ * The base's commands, and the scripts they reach in the package.json they run in: "npm test" there may
+ * lead on to a script in another package. One that is not at the top and did not change is not read.
+ */
+function commandsWithScripts(root, was, workdir, changes) {
+  const cmds = [was.test, was.preTest, was.smoke];
+  const file = path.posix.join((workdir || '').trim() || '.', 'package.json');
+  const sha = changes.has(file) ? changes.get(file).oldSha : rootFiles(root, 'HEAD').get(file);
+  const top = sha && parse(readBlobs(root, [sha]).get(sha));
+  const scripts = (top && top.scripts) || {};
+  return [...cmds, ...[...reached(cmds, scripts)].map((name) => scripts[name])];
 }
 
 /**
  * Decide, before any of the pull request's code runs, whether there is anything to check, and read
  * all that will be needed. Null when there is not. Throws when git cannot be read.
  *
- * `before` and `after` are the config at the old commit and at this one. `isTest` comes from `before`. The pull request's own idea of
- * which files are tests is never asked: naming a source file there would roll that file back too, and
- * the old program with the old tests always passes.
+ * `before` and `after` are the config at the old commit and at this one. `isTest` comes from `before`.
+ * The pull request's own idea of which files are tests is never asked: naming a source file there would
+ * roll that file back too, and the old program with the old tests always passes.
  */
 function planOldTests({ root, changes, config, before, after, isTest }) {
   const was = before.commands || {};
   const now = after.commands || {};
   const changed = (k) => Boolean(was[k]) && was[k] !== now[k];
-  const command = (k) => (changed(k) ? was[k] : (config.commands || {})[k]) || '';
-  let commandChanged = changed('test') || changed('preTest');
+  let commandChanged = ['test', 'preTest', 'smoke'].some(changed);
 
   const existing = [];
   const added = [];
   const manifests = [];
   const settings = [];
+  const shared = [];
   for (const [file, c] of changes) {
-    if (RUNNER_SETTINGS.test(file)) settings.push([file, c]);
+    if (RUNNER_SETTINGS.test(file) || CONFTEST.test(file)) settings.push([file, c]);
+    if (SHARED_SETTINGS.test(file)) shared.push([file, c]);
+    else if (RUNNER_SETTINGS.test(file)) continue;
     else if (inTestTree(file, isTest)) {
       if (c.oldSha) existing.push([file, c]);
       else if (isTest(file)) added.push(file);
@@ -109,26 +141,31 @@ function planOldTests({ root, changes, config, before, after, isTest }) {
   const odd = existing.find(([, c]) => !isBlob(c.oldMode));
   if (odd) throw new Error(`${shown(odd[0])} was not an ordinary file`);
 
-  const blobs = readBlobs(root, [...existing, ...manifests, ...settings]
+  const blobs = readBlobs(root, [...existing, ...manifests, ...settings, ...shared]
     .flatMap(([, c]) => [isBlob(c.oldMode) && c.oldSha, isBlob(c.newMode) && c.newSha].filter(Boolean)));
   const same = (c) => isBlob(c.oldMode) && isBlob(c.newMode) && sameText(blobs.get(c.oldSha), blobs.get(c.newSha));
   const put = [];
   const edited = [];
   const gone = new Set();
-  const unchecked = settings.filter(([, c]) => !same(c)).map(([file]) => file);
+  const text = (mode, sha) => testSections(isBlob(mode) && sha ? blobs.get(sha) : null);
+  const unchecked = [
+    ...settings.filter(([, c]) => !same(c)),
+    ...shared.filter(([, c]) => text(c.oldMode, c.oldSha) !== text(c.newMode, c.newSha)),
+  ].map(([file]) => file);
   for (const [file, c] of existing) {
     if (same(c)) continue;
     edited.push(file);
     if (!c.newSha) gone.add(file);
     put.push({ file, data: blobs.get(c.oldSha), mode: c.oldMode === '100755' ? 0o755 : 0o644 });
   }
+  const cmds = manifests.length ? commandsWithScripts(root, was, config.workdir, changes) : [];
   for (const [file, c] of manifests) {
     const old = parse(blobs.get(c.oldSha));
     const head = parse(blobs.get(c.newSha));
     if (!old || !head) continue;
-    if (['jest', 'vitest'].some((k) => JSON.stringify(old[k]) !== JSON.stringify(head[k]))) unchecked.push(file);
+    if (PACKAGE_SETTINGS.some((k) => JSON.stringify(old[k]) !== JSON.stringify(head[k]))) unchecked.push(file);
     if (JSON.stringify(old.scripts) === JSON.stringify(head.scripts)) continue;
-    if (testScriptChanged(old, head)) commandChanged = true;
+    if (reachedScriptChanged(cmds, old.scripts, head.scripts)) commandChanged = true;
     put.push({ file, data: Buffer.from(`${JSON.stringify({ ...head, scripts: old.scripts }, null, 2)}\n`) });
   }
   // Not rolled back: old settings may not suit the new code. So say it was seen and not checked.
@@ -137,14 +174,15 @@ function planOldTests({ root, changes, config, before, after, isTest }) {
   for (const file of added) put.push({ file, data: null });
   return {
     put, edited, gone, commandChanged, isTest, note,
-    test: command('test'), testOne: command('testOne'), preTest: command('preTest'),
+    test: changed('test') ? was.test : (config.commands || {}).test,
+    // Only one the base already had. One the pull request brings, or rewrites, could run nothing.
+    testOne: was.testOne && was.testOne === now.testOne ? was.testOne : '',
+    // Undefined: not changed, so whatever worked for the pull request.
+    preTest: changed('preTest') ? was.preTest : undefined, smoke: changed('smoke') ? was.smoke : undefined,
   };
 }
 
 const renames = (files) => new Map((files || []).filter((f) => f.previous_filename && f.status === 'renamed').map((f) => [f.previous_filename, f.filename]));
-
-/** The project's own setup step before its tests, when it has one. Nothing after it runs if it fails. */
-const setupStep = (cmd, timeouts) => ((cmd || '').trim() ? [{ cmd, timeoutMs: timeouts.testMs || 600000, first: true }] : []);
 
 /**
  * What to run: the whole suite when it is quick, or when the command itself changed, because nothing
@@ -180,8 +218,13 @@ function stepsFor(plan, { fast, timeouts, targeted, files, workdir }) {
  * @returns {Promise<object>} the run that settled it. `ok` means the failure stands.
  */
 async function ownTestsAgain(plan, { whole, failed }, ctx, go) {
-  const setup = setupStep(ctx.preTest, ctx.timeouts);
-  if (whole) return go([...setup, { cmd: ctx.test, timeoutMs: ctx.timeouts.testMs || 600000 }]);
+  const setup = setupSteps(ctx, ctx);
+  if (whole) {
+    const own = await go([...setup, { cmd: ctx.test, timeoutMs: ctx.timeouts.testMs || 600000 }]);
+    // Builds seldom clean up, so the built copy of a test this change deleted is still there and still
+    // fails. That says nothing against the old tests, and must not hide a deleted one.
+    return !own.ok && !own.outOfTime && !own.stuck && setup.length && plan.gone.size ? { ok: true } : own;
+  }
   let last = setup.length ? await go(setup) : { ok: true };
   const renamedTo = renames(ctx.files);
   for (const { file } of last.ok ? failed : []) {
@@ -214,23 +257,50 @@ function describe(plan, r, { whole, left }, changedFiles) {
   const names = nameSome(plan.edited.map(shown));
   const files = n === 1 ? 'test file' : 'test files';
   if (r.ok) {
-    const command = plan.commandChanged ? 'the old test command' : whole ? 'the test command' : 'the one-file test command';
+    const command = plan.commandChanged ? 'the old test commands' : whole ? 'the test command' : 'the one-file test command';
+    const succeed = plan.commandChanged ? 'still succeed' : 'still succeeds';
     return n
-      ? `${command} still succeeds with the old version${n === 1 ? '' : 's'} of the ${n} ${files} this change edited put back (${names})`
-      : 'the old test command still succeeds with the new code';
+      ? `${command} ${succeed} with the old version${n === 1 ? '' : 's'} of the ${n} ${files} this change edited put back (${names}), and Felix checked that ${n === 1 ? 'it was' : 'they were'} run`
+      : `${command} ${succeed} with the new code`;
   }
   const note = whole ? '' : ` (${['one file at a time, as the whole suite is too slow to run twice', left.length && `left out ${left.join(', ')}`].filter(Boolean).join('; ')})`;
   const what = n
-    ? `the old version${n === 1 ? '' : 's'} of ${n} changed ${files} fail${n === 1 ? 's' : ''} with the new code${plan.commandChanged ? ', run with the old test command' : ''}`
-    : 'the tests fail when run with the old test command';
+    ? `the old version${n === 1 ? '' : 's'} of ${n} changed ${files} fail${n === 1 ? 's' : ''} with the new code${plan.commandChanged ? ', run with the old test commands' : ''}`
+    : 'the tests fail when run with the old test commands';
   return `${what} (${r.how})${note}. Right if the behaviour was meant to change; a warning sign if not.${movedNote(plan, changedFiles)}`
     + (n ? ` Files: ${names}` : '');
 }
 
 /**
+ * Everything succeeded with the old tests in place. Were they run? Break them, one at a time or in a
+ * few groups when there are many, and see that the same commands now fail.
+ * @returns {Promise<{unrun?:string[], outOfTime?:boolean, stuck?:boolean}>} an empty one: yes, they were
+ */
+async function provesTheyRan(plan, work, setup, ctx, go) {
+  const files = work.whole ? plan.edited : work.steps.map((s) => s.file);
+  const groups = Array.from({ length: Math.min(MAX_BREAKS, files.length) }, (_, i) => files.filter((_f, k) => k % MAX_BREAKS === i));
+  const old = new Map(plan.put.map((p) => [p.file, p]));
+  for (const group of groups) {
+    const swap = createSwap(ctx.root);
+    let r = null;
+    try {
+      for (const file of group) swap.put(file, breakFile(file, old.get(file).data));
+      r = await go([...setup, ...(work.whole ? work.steps : work.steps.filter((s) => group.includes(s.file)))], { keepGoing: true });
+    } finally {
+      if (!r || !r.stuck) swap.restore(); // the old test, not the pull request's own
+    }
+    if (r.stuck) return { stuck: true };
+    if (r.outOfTime || r.timedOut) return { outOfTime: true };
+    // One at a time, each broken file has a command of its own that has to fail.
+    const unrun = work.whole || r.failed.some((s) => s.first) ? (r.ok ? group : []) : group.filter((f) => !r.failed.some((s) => s.file === f));
+    if (unrun.length) return { unrun };
+  }
+  return {};
+}
+
+/**
  * Put the old tests in place, run them, and put everything back.
  *
- * @param {boolean} [ctx.more]  another check will use this folder afterwards
  * @returns {Promise<{row:object, clean:boolean}>} `clean` is false when the folder is not as it was,
  *   or cannot safely be touched again
  */
@@ -243,22 +313,26 @@ async function runOldTests(plan, ctx) {
   // One limit on everything below, so a slow suite cannot be made to run for ever.
   const end = Date.now() + Math.min(MAX_TOTAL_MS, 3 * (ctx.timeouts.testMs || MAX_TOTAL_MS));
   const go = (steps, opts) => runSteps(steps, { ...ctx, ...opts, limitMs: end - Date.now() });
+  // The base's own setup step and build when this change edited them, or else the ones that worked here.
+  const setup = setupSteps({ preTest: plan.preTest ?? ctx.preTest, smoke: plan.smoke ?? ctx.smoke }, ctx);
   const swap = createSwap(ctx.root);
   let ran = null;
+  let proof = {};
   let problem = null;
   let clean = true;
   try {
     // Removals first: on a disk that ignores case, a file renamed only by case is the same file.
     for (const p of [...plan.put].sort((a, b) => (a.data ? 1 : 0) - (b.data ? 1 : 0))) swap.put(p.file, p.data, p.mode);
-    // The setup step again, now with the old files: it may build the copy the tests really run.
-    ran = await go([...setupStep(plan.preTest, ctx.timeouts), ...work.steps], { keepGoing: true, nameFailures: true });
+    ran = await go([...setup, ...work.steps], { keepGoing: true, nameFailures: true });
+    if (ran.ok && !work.left.length && !plan.note && plan.edited.length) proof = await provesTheyRan(plan, work, setup, ctx, go);
   } catch (e) {
     logger.warn(`${NAME}: ${e.message}`);
     problem = e;
+    ran = null;
   }
   // Which answers changed is what a person needs to decide. For the comment: the judge never sees it.
   const warn = (detail) => ({ ...say('fail', detail, ran.output), ...(ran.failures ? { failures: ran.failures } : {}) });
-  if (ran && ran.stuck && ran.outOfTime) return { row: say('skip', OUT_OF_TIME), clean: false };
+  if (ran && (proof.stuck || (ran.stuck && ran.outOfTime))) return { row: say('skip', OUT_OF_TIME), clean: false };
   if (ran && ran.stuck) {
     // A container that outlived its time limit could swap a folder for a link while Felix writes, so
     // the files stay as they are. The whole folder is thrown away at the end of the run anyway.
@@ -278,7 +352,10 @@ async function runOldTests(plan, ctx) {
   let again = null;
   if (ran.outOfTime) result = say('skip', OUT_OF_TIME);
   else if (ran.ok && work.left.length) result = say('skip', `no answer: the edited test files that were run succeed in their old form, but not all could be run (left out ${work.left.join(', ')})`);
-  else if (ran.ok) result = say('pass', describe(plan, ran, work, ctx.files), ran.output);
+  else if (ran.ok && plan.note) result = row(NAME, 'skip', `no answer: the old tests succeed, but ${plan.note}`);
+  else if (proof.outOfTime) result = say('skip', OUT_OF_TIME);
+  else if (proof.unrun) result = say('skip', `no answer: the test command does not run ${nameSome(proof.unrun.map(shown))}, or runs a prebuilt copy`);
+  else if (ran.ok) result = { ...say('pass', describe(plan, ran, work, ctx.files), ran.output), ...(plan.edited.length ? {} : { commandOnly: true }) };
   else {
     // Only with every file back: otherwise it would not be the pull request's own tests that ran.
     if (clean) again = await ownTestsAgain(plan, { whole: work.whole, failed: ran.failed }, ctx, go);
@@ -286,11 +363,7 @@ async function runOldTests(plan, ctx) {
     else result = say('skip', again.outOfTime ? OUT_OF_TIME : NOT_TWICE);
     if (again && again.stuck) clean = false;
   }
-  // Whatever the setup step builds was built from the old files. Rebuild it for the next check.
-  if (clean && ctx.more && !again) {
-    const setup = setupStep(ctx.preTest, ctx.timeouts);
-    if (setup.length && !(await go(setup)).ok) clean = false;
-  }
+  // Whatever the setup builds was built from the old files. The next check builds its own first.
   return { row: result, clean };
 }
 

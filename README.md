@@ -897,16 +897,21 @@ Felix also runs the tests **as they were on the base branch** against the new co
 
 If the old tests fail, that is **right when the behaviour was meant to change and a warning sign
 when it was not**. No program can tell those apart, so the row asks a person and never changes the
-verdict. On by default. It costs one more test run, and only on those PRs: any other PR gets no row.
-When they fail, the comment lists the first few answers that changed, such as "net pay: was 3800, now
-3700", if the test runner's output says so. The AI judge does not get that list.
+verdict. On by default, and only on those PRs: any other PR gets no row. When they fail, the comment
+lists the first few answers that changed, such as "net pay: was 3800, now 3700", if the test runner's
+output says so. That list is what the tests printed. Felix has not checked it.
 
 When the old tests fail, Felix runs the PR's own tests once more. If those fail too, the suite simply
 cannot run twice in one folder, and the row says it cannot tell instead of warning.
 
-A pass says only that the test command still succeeds with the old files put back. A command that does
-no more than compile will pass whatever the tests say. Which files are tests, and the old command, are
-read from the base branch. If `commands.preTest` is set, it runs again on the old files.
+**A pass is earned.** When the old tests succeed, Felix breaks each one on purpose and checks that the
+command now fails: one at a time up to 5 files, or in 5 groups when there are more. If nobody notices,
+the command does not run that file, or runs a copy built earlier, and the row says "no answer" instead
+of passing. So a pass costs two to six more test runs, and a fail costs two.
+
+`commands.preTest` and the build (`commands.smoke`) run again before every one of those runs, so tests
+that use a compiled copy get a fresh one. Which files are tests, and the old commands, are read from
+the base branch.
 
 What it does not do:
 
@@ -914,9 +919,14 @@ What it does not do:
   unless the test command itself changed. If any had to be left out, the row is never a pass.
 - It all has to fit in three times the test time limit, and never more than 10 minutes. Running out is
   "no answer".
-- It does not put back test-runner settings such as `vitest.config.js` or `pytest.ini`. When a PR edits
-  them, the row says Felix cannot check that. It cannot see tests switched off in a script that the
-  test script calls.
+- It does not put back test-runner settings: `vitest.config.*`, `jest.config.*`, `.mocharc.*`,
+  `pytest.ini`, `tox.ini`, an added `conftest.py`, or the pytest and tox parts of `pyproject.toml` and
+  `setup.cfg`. Settings can leave single tests out, so when a PR edits them, or any `conftest.py`, the row
+  is never a pass.
+- It follows `npm run` from script to script (pnpm and yarn too), but it cannot see tests switched off
+  inside a program that a script calls.
+- When a PR changes only the commands and no test file, there is no old test to break, so that pass
+  says only that the old commands still succeed.
 - Moving or renaming source files, or switching test runner, breaks the old tests honestly, so expect
   the warning there. When source files moved, the warning says that can be the reason.
 - With `isolation.mode: "docker"`, it does not run once any earlier step has timed out, because the
@@ -935,7 +945,8 @@ noticed and which lines were missed. It fails, advisory only, when they noticed 
 
 It also runs the unchanged tests once before and once after. A suite that cannot run twice in one
 folder, or a planted bug that leaves a mess behind, would make every bug look noticed, so then the
-check says it cannot tell.
+check says it cannot tell. If not one bug is noticed, it breaks the changed files completely and tries
+once more, to tell weak tests from tests that never run that code.
 
 It plants up to `maxBugs` (8 by default, 30 at most) in JavaScript, TypeScript and Python files and
 stops after `budgetMs`, so it can add **up to 2 minutes**. The same commit always gets the same bugs.
@@ -945,8 +956,10 @@ What it does not do:
 - **It cannot catch a test that expects the wrong answer.** That test notices every planted bug. Only
   an answer worked out by someone else catches it.
 - If the suite takes over 30 seconds, only the test files the PR touches are run.
-- If the tests run a compiled copy that `commands.test` does not rebuild, a bug planted in the source
-  never reaches them and every one is reported as missed. Leave it off there.
+- The tests may run a compiled copy only if `commands.preTest`, `commands.smoke` or `commands.test`
+  makes it. Felix builds again for every bug, so a slow build leaves time for fewer. A copy made by
+  anything else, such as the install step, never gets the bug, and the row says so.
+- In a very large PR it looks at only some of the changed files, and names ones it did not examine.
 - It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
   Felix changes files.
 - Some planted bugs change nothing that matters. One miss is a hint to look, not a fault.
@@ -955,8 +968,8 @@ What it does not do:
 "plantedBugs": { "enabled": true, "maxBugs": 8, "budgetMs": 120000 }
 ```
 
-The AI judge is never shown a pass from either of these two checks. They run after the PR's own code
-has, so a pass could have been forged. It does see a fail or a skip.
+The AI judge is never shown either of these two rows, whatever they say. They are advice for a person,
+and they run after the PR's own code has, so any result could have been forged.
 
 ### Secrets scanning
 

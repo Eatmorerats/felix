@@ -20,15 +20,18 @@
 
 const { createHash } = require('crypto');
 const { createSwap, SwapError } = require('./swap');
+const { breakFile } = require('./break-file');
 const { isLikelyGenerated } = require('./crap');
 const { resolvePlantedBugs } = require('./config');
 const {
-  MAX_ONE_FILES, isBlob, readBlobs, inTestTree, shown, nameSome, row, oneFile, runSteps,
+  MAX_ONE_FILES, isBlob, readBlobs, blobSizes, inTestTree, shown, nameSome, row, oneFile, setupSteps, runSteps,
 } = require('./rerun');
 const { logger } = require('./util/logger');
 
 const NAME = 'planted bugs';
 const MAX_SITES = 2000; // places to choose from; choosing among millions would take minutes
+const MAX_FILE_BYTES = 2 ** 20;
+const MAX_TOTAL_BYTES = 8 * 2 ** 20; // read before the time budget starts, so it has a limit of its own
 const NOT_TWICE = 'the tests do not pass when run a second time in the same folder, so this check cannot tell anything';
 const LEFTOVERS = 'a planted bug left something behind that makes the unchanged tests fail too, so this check cannot tell anything';
 const SOURCE = /\.([cm]?js|jsx|tsx?|py)$/i;
@@ -38,12 +41,30 @@ const NOT_SOURCE = /(\.config\.[^/]+|\.d\.ts|\.min\.js)$|(^|\/)(node_modules|ven
 const BLANK = '\u0001'; // the same length as what it hides, and nothing below matches it. A comment
 // becomes spaces instead, because to the code around it a comment is a space.
 
-/** A `/` here starts a regular expression rather than a division. */
-function regexCanStart(before) {
-  const t = before.trimEnd();
-  if (!t) return true;
-  if (/(^|[^\w$.])(return|typeof|case|in|of|do|else|void|delete|throw|new|await|yield)$/.test(t)) return true;
-  return !/[\w$)\]\u0001]$/.test(t);
+/** Would a `/` at `at` start a regular expression rather than a division? `out` is a list of characters. */
+function regexCanStart(out, at) {
+  let k = at - 1;
+  while (k >= 0 && /\s/.test(out[k])) k--;
+  if (k < 0) return true;
+  if (/(^|[^\w$.])(return|typeof|case|in|of|do|else|void|delete|throw|new|await|yield)$/.test(out.slice(Math.max(0, k - 8), k + 1).join(''))) return true;
+  return !/[\w$)\]\u0001]/.test(out[k]);
+}
+
+/**
+ * Where a regular expression would end, for one that starts anywhere on this line: a function from
+ * the place of its first slash to the place of its closing one, or -1. Worked out once per line, from
+ * the right, because looking ahead again from every slash takes minutes on a line full of them.
+ */
+function regexEnds(line) {
+  const n = line.length;
+  const outside = new Int32Array(n + 3).fill(-1);
+  const inClass = new Int32Array(n + 3).fill(-1); // between [ and ], where a slash is only a slash
+  for (let k = n - 1; k >= 0; k--) {
+    const c = line[k];
+    outside[k] = c === '/' ? k : c === '\\' ? outside[k + 2] : c === '[' ? inClass[k + 1] : outside[k + 1];
+    inClass[k] = c === '\\' ? inClass[k + 2] : c === ']' ? outside[k + 1] : inClass[k + 1];
+  }
+  return (slash) => outside[slash + 1];
 }
 
 /** The text with every string, comment and regular expression replaced by blanks, line breaks kept. */
@@ -65,6 +86,9 @@ function maskCode(text, python) {
   };
 
   let i = 0;
+  let lineStart = 0;
+  let lineStop = -1;
+  let endOf = null;
   const templates = []; // brace depth inside each open ${ }
   /** From inside a template literal to its end, or to the next ${, whose contents are code. */
   const template = (from) => {
@@ -93,9 +117,12 @@ function maskCode(text, python) {
     else if (c === '}' && templates.length && templates[templates.length - 1]-- === 0) {
       templates.pop(); hide(i, i + 1); i = template(i + 1); continue;
     } else if (c === '/') {
-      const line = text.slice(i, lineEnd(i));
-      const m = line.match(/^\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/[a-z]*/);
-      if (m && regexCanStart(out.slice(Math.max(0, i - 200), i).join(''))) end = i + m[0].length;
+      if (i >= lineStop) { lineStart = i; lineStop = lineEnd(i); endOf = regexEnds(text.slice(i, lineStop)); }
+      const close = endOf(i - lineStart);
+      if (close >= 0 && regexCanStart(out, i)) {
+        end = lineStart + close + 1;
+        while (/[a-z]/.test(text[end] || '')) end++;
+      }
     }
     if (end) { hide(i, end, blank); i = end; } else i++;
   }
@@ -241,6 +268,8 @@ function evenly(max) {
   };
 }
 
+const notExamined = (files) => `Changed files not examined: ${nameSome(files.map(shown))}`;
+
 /**
  * Decide, before any of the pull request's code runs, what would be planted. Null when the check is
  * off or there is nowhere to plant. Throws when git cannot be read. `isTest` is the base branch's
@@ -249,28 +278,51 @@ function evenly(max) {
 function planPlantedBugs({ root, headSha, changes, files, config, isTest }) {
   const opts = resolvePlantedBugs(config.plantedBugs);
   if (!opts.enabled) return null;
-  const wanted = files.filter((f) => f.patch && SOURCE.test(f.filename) && !NOT_SOURCE.test(f.filename)
+  const source = files.filter((f) => SOURCE.test(f.filename) && !NOT_SOURCE.test(f.filename)
     && !inTestTree(f.filename, isTest) && changes.has(f.filename) && isBlob(changes.get(f.filename).newMode));
-  const blobs = readBlobs(root, wanted.map((f) => changes.get(f.filename).newSha));
+  const wanted = source.filter((f) => f.patch);
+  const shaOf = (f) => changes.get(f.filename).newSha;
+  const sizes = blobSizes(root, wanted.map(shaOf));
   const sites = evenly(MAX_SITES);
   const texts = new Map();
-  for (const f of wanted) {
-    const data = blobs.get(changes.get(f.filename).newSha);
+  // GitHub leaves the patch out when it is very big, and then there is no telling which lines are new.
+  const unread = source.filter((f) => !f.patch && f.changes > 0).map((f) => f.filename);
+  // Which files get looked at is up to the same dice, so their order in the change decides nothing.
+  const order = dice(`files:${headSha}`)(wanted);
+  let blobs = new Map();
+  let bytes = 0;
+  let places = 0; // files that gave somewhere to plant
+  const step = Math.max(opts.maxBugs, 16); // files read per git process
+  for (const [i, f] of order.entries()) {
+    if (i % step === 0 && places < opts.maxBugs) {
+      const batch = [];
+      for (const b of order.slice(i, i + step)) {
+        const size = sizes.get(shaOf(b));
+        if (size > MAX_FILE_BYTES || bytes + size > MAX_TOTAL_BYTES) continue;
+        bytes += size;
+        batch.push(shaOf(b));
+      }
+      blobs = readBlobs(root, batch);
+    }
+    const data = places < opts.maxBugs && blobs.get(shaOf(f));
+    if (!data) { unread.push(f.filename); continue; }
     const text = data.toString('utf8');
     // Text that does not survive the round trip would be damaged by writing it back.
-    if (data.length > 2 ** 20 || isLikelyGenerated(text) || !Buffer.from(text).equals(data)) continue;
+    if (isLikelyGenerated(text) || !Buffer.from(text).equals(data)) continue;
+    let here = 0;
     const lines = text.split(/\r?\n/);
     const code = maskCode(text, /\.py$/i.test(f.filename)).split(/\r?\n/);
     for (const line of placeLines(addedLines(f.patch), lines)) {
-      for (const m of mistakesOn(code[line - 1], f.filename)) sites.add({ file: f.filename, line, ...m });
+      for (const m of mistakesOn(code[line - 1], f.filename)) { sites.add({ file: f.filename, line, ...m }); here++; }
     }
+    if (here) places++;
     texts.set(f.filename, text);
   }
   const bugs = choose(sites.kept, opts.maxBugs, headSha);
-  if (!bugs.length) return null;
+  if (!bugs.length) return unread.length ? { skip: `did not run: found nowhere to plant a bug. ${notExamined(unread)}` } : null;
   // Slow suites run only the test files this change touches, so remember which those are.
   const tests = [...changes].filter(([file, c]) => c.newSha && isTest(file)).map(([file]) => file);
-  return { bugs, texts, tests, budgetMs: opts.budgetMs };
+  return { bugs, texts, tests, unread, budgetMs: opts.budgetMs };
 }
 
 /** The file's text with one mistake in it. */
@@ -291,7 +343,9 @@ async function runPlantedBugs(plan, ctx) {
   const started = Date.now();
   const skip = (why) => ({ row: row(NAME, 'skip', `did not run: ${why}`), clean: true });
 
-  let steps = [{ cmd: test, timeoutMs: timeouts.testMs || 600000 }];
+  // The setup step and the build again every time, or the tests could run a copy made before the bug.
+  const setup = setupSteps(ctx, ctx);
+  let steps = [...setup, { cmd: test, timeoutMs: timeouts.testMs || 600000 }];
   let usual = testMs; // what one round of tests takes when nothing is wrong
   let scope = '';
   if (!fast) {
@@ -302,20 +356,21 @@ async function runPlantedBugs(plan, ctx) {
         ? 'the suite is too slow to run again and no test file this change edits passes on its own'
         : 'the suite is too slow to run again and this change edits no test file');
     }
-    steps = files.map((f) => ({ cmd: oneFile(testOne, f), timeoutMs: timeouts.testOneMs || 180000 }));
+    steps = [...setup, ...files.map((f) => ({ cmd: oneFile(testOne, f), timeoutMs: timeouts.testOneMs || 180000 }))];
     usual = files.reduce((sum, f) => sum + targeted.get(f).ms, 0);
     scope = `, running only the ${files.length} test file${files.length === 1 ? '' : 's'} it edits`;
   }
 
-  const patience = Math.max(10000, usual * 5); // a mistake that loops for ever must not eat the budget
   const timeLeft = () => plan.budgetMs - (Date.now() - started);
   const noTime = 'the time allowed ran out before the first one';
 
   // The unchanged code first, the same way. If that fails, every mistake would look noticed.
   const first = timeLeft();
   if (first < usual) return skip(noTime);
-  const control = await runSteps(steps, { ...ctx, limitMs: Math.min(first, patience) });
-  if (!control.ok) return skip(control.timedOut && first < patience ? noTime : NOT_TWICE);
+  const control = await runSteps(steps, { ...ctx, limitMs: first });
+  if (!control.ok) return skip(control.outOfTime ? noTime : NOT_TWICE);
+  if (setup.length) usual = Math.max(usual, control.ms); // only now is the time for the setup known
+  const patience = Math.max(10000, usual * 5); // a mistake that loops for ever must not eat the budget
 
   const missed = [];
   let planted = 0;
@@ -338,7 +393,7 @@ async function runPlantedBugs(plan, ctx) {
       swap.put(bug.file, Buffer.from(withBug(now, bug)));
       const r = await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) });
       // Out of budget is not the same as noticed. Only a real wait counts as a hang.
-      if (r.timedOut && left < patience) { tried--; break; }
+      if (r.outOfTime && left < patience) { tried--; break; }
       planted++;
       if (r.ok) missed.push(bug);
     } catch (e) {
@@ -355,8 +410,31 @@ async function runPlantedBugs(plan, ctx) {
   }
 
   // A test cut short by a mistake may not clean up, and then every later mistake looks noticed too.
-  if (clean && planted > missed.length
-    && !(await runSteps(steps, { ...ctx, limitMs: Math.min(timeLeft(), patience) })).ok) return skip(LEFTOVERS);
+  let unsure = '';
+  if (clean && planted > missed.length) {
+    const left = timeLeft();
+    const last = await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) });
+    if (last.outOfTime && left < patience) unsure = '. Time ran out before Felix could check that no planted bug left a mess that made later ones look noticed';
+    else if (!last.ok) return skip(LEFTOVERS);
+  }
+
+  // Not one noticed: are these tests blind, or do they never run this code at all?
+  let neverRun = false;
+  const hit = [...new Set(missed.map((b) => b.file))];
+  if (clean && planted && planted === missed.length) {
+    const left = timeLeft();
+    try {
+      for (const file of hit) swap.put(file, breakFile(file, swap.read(file)));
+      neverRun = (await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) })).ok;
+    } catch (e) {
+      logger.warn(`${NAME}: ${e.message}`);
+    } finally {
+      try { swap.restore(); } catch (e) {
+        clean = false;
+        logger.warn(`${NAME}: ${e.message}`);
+      }
+    }
+  }
 
   if (!planted) {
     const why = unsafe ? 'could not change the code safely'
@@ -368,8 +446,15 @@ async function runPlantedBugs(plan, ctx) {
   const untried = plan.bugs.length - tried;
   const detail = `the tests noticed ${noticed} of ${planted} bug${planted === 1 ? '' : 's'} Felix planted in the changed lines${scope}`
     + (untried > 0 ? ` (time ran out for ${untried} more)` : '')
-    + (missed.length ? `. Missed: ${nameSome(missed.map((b) => `${shown(b.file)}:${b.line} (${b.kind})`), missed.length)}` : '');
-  return { row: row(NAME, noticed * 2 < planted ? 'fail' : 'pass', detail), clean };
+    + (missed.length ? `. Missed: ${nameSome(missed.map((b) => `${shown(b.file)}:${b.line} (${b.kind})`), missed.length)}` : '')
+    + (neverRun ? `. The tests do not run ${hit.length === 1 ? 'this file, or run a prebuilt copy of it' : 'these files, or run a prebuilt copy of them'}` : '')
+    + unsure
+    + (plan.unread && plan.unread.length ? `. ${notExamined(plan.unread)}` : '');
+  return {
+    // summary.js chooses its words by these two, never by reading the line above.
+    row: { ...row(NAME, noticed * 2 < planted ? 'fail' : 'pass', detail), missed: missed.length, ...(neverRun ? { neverRun } : {}) },
+    clean,
+  };
 }
 
 module.exports = {
