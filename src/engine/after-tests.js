@@ -85,7 +85,8 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
     try {
       const done = await clock.time(label, () => start(plan, ctx));
       clean = done.clean;
-      rows.push(done.row);
+      ctx.built = Boolean(done.built); // the built folder no longer holds the pull request's own files
+      if (done.row) rows.push(done.row);
     } catch (e) {
       logger.warn(`${name}: ${e.message}`);
       rows.push(row(name, 'skip', 'did not run: Felix hit a problem running it'));

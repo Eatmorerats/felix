@@ -6904,7 +6904,7 @@ atest('OLD TESTS — a rewritten script behind the test command is undone', asyn
   const pkg = (unit, lint = 'x') => JSON.stringify({ name: 'fixture', scripts: { unit, lint } });
   const opts = { before: { 'package.json': pkg('node test/run.js') }, commands: { test: 'npm run --silent unit' } };
   const off = await rerunTier1({ 'src/pay.js': WRONG_TAX, 'package.json': pkg('node -v') }, opts);
-  assert.strictEqual(off.old.status, 'fail');
+  assert.strictEqual(off.old.status, 'fail', off.old.detail);
   assert.match(off.old.detail, /^the tests fail when run with the old test commands/);
   assert.strictEqual((await rerunTier1({ 'package.json': pkg('node test/run.js', 'y') }, opts)).old, undefined);
 });
@@ -6979,22 +6979,152 @@ test('PLANTED BUGS — a huge change: only so much is read, in an order the chan
   assert.strictEqual(sent(0), null);
 });
 
+/** A project with a build that notes each run in a file outside the repo. `builds()` counts and forgets. */
+function countedBuild(script) {
+  const log = path.join(tmpdir(), 'builds.txt');
+  fs.writeFileSync(log, '');
+  return {
+    files: { 'build.js': `require('fs').appendFileSync(${JSON.stringify(log)}, 'x');\n${script}`, '.gitignore': 'dist\n' },
+    builds: () => { const n = fs.readFileSync(log, 'utf8').length; fs.writeFileSync(log, ''); return n; },
+  };
+}
+// The tests are read from the source. The code they test comes from dist/, which only the build makes.
+const COPY_SRC = "require('fs').cpSync('src', 'dist/src', { recursive: true });\n";
+const DIST_TEST = PAY_TEST.replace('../src/pay', '../dist/src/pay');
+const TIDY = RERUN_FILES['src/pay.js'].replace('x * 2', '2 * x');
+const PLANT_TWO = { plantedBugs: { enabled: true, maxBugs: 2 } };
+
+atest('NO BUILD — tests that read the source are not built for again, and the answers stay right', async () => {
+  const b = countedBuild('');
+  const opts = { before: b.files, commands: { smoke: 'node build.js' }, config: PLANT_TWO };
+  const good = await rerunTier1({ 'src/pay.js': TIDY, 'test/pay.test.js': `${PAY_TEST}// more\n` }, opts);
+  assert.match(good.old.detail, /put back \(`test\/pay\.test\.js`\), and Felix checked that it was run$/);
+  assert.strictEqual(good.planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
+  assert.strictEqual(b.builds(), 1, 'only the normal one');
+  const bad = await rerunTier1({ 'src/pay.js': WRONG_TAX, 'test/pay.test.js': PAY_TEST.replace('4', '6') }, { ...opts, config: {} });
+  assert.strictEqual(bad.old.status, 'fail');
+  assert.strictEqual(b.builds(), 1);
+  // More than one file: after a failure each has to be seen to be read, so nothing is left to luck.
+  const two = await rerunTier1(
+    { 'src/pay.js': WRONG_TAX, 'test/pay.test.js': PAY_TEST.replace('4', '6'), 'test/two.test.js': '2\n' },
+    { ...opts, before: { ...b.files, 'test/two.test.js': '1\n' }, config: {} },
+  );
+  assert.strictEqual(two.old.status, 'fail');
+  assert.strictEqual(b.builds(), 1);
+});
+
+atest('NO BUILD — the trap: tests from the source, the code they test from the built folder', async () => {
+  const b = countedBuild(COPY_SRC);
+  const opts = { before: { ...b.files, 'test/pay.test.js': DIST_TEST }, commands: { smoke: 'node build.js' }, untouched: false };
+  // The built copy already holds the new code, so the old tests need no build.
+  const bad = await rerunTier1({ 'src/pay.js': WRONG_TAX, 'test/pay.test.js': DIST_TEST.replace('4', '6') }, opts);
+  assert.strictEqual(bad.old.status, 'fail');
+  assert.strictEqual(b.builds(), 1);
+  // It never holds a planted bug, so those do: unchanged, two bugs, unchanged.
+  const good = await rerunTier1({ 'src/pay.js': TIDY, 'test/pay.test.js': `${DIST_TEST}// more\n` }, { ...opts, config: PLANT_TWO });
+  assert.strictEqual(good.old.status, 'pass', good.old.detail);
+  assert.strictEqual(good.planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
+  assert.strictEqual(b.builds(), 1 + 4);
+});
+
+atest('NO BUILD — tests that cannot succeed without the build prove nothing by failing, so it is built each time', async () => {
+  const b = countedBuild(COPY_SRC);
+  const opts = {
+    before: { ...b.files, 'test/pay.test.js': DIST_TEST }, untouched: false, config: PLANT_TWO,
+    commands: { preTest: 'node -e "require(\'fs\').rmSync(\'dist\',{recursive:true,force:true})"', smoke: 'node build.js' },
+  };
+  const { old, planted } = await rerunTier1({ 'src/pay.js': TIDY, 'test/pay.test.js': `${DIST_TEST}// more\n` }, opts);
+  assert.strictEqual(old.status, 'pass', old.detail);
+  assert.strictEqual(planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
+  // A bug nobody checks for must not look noticed because the folder was empty.
+  const blind = await rerunTier1({ 'src/pay.js': `${RERUN_FILES['src/pay.js']}exports.fee = (x) => x + 5;\n` }, opts);
+  assert.match(blind.planted.detail, /^the tests noticed 0 of 2 /);
+});
+
+atest('NO BUILD — bugs in files the tests read directly go before the ones that need a build', async () => {
+  // One checked file only in dist/, one read from the source that has a line nobody checks.
+  const b = countedBuild(COPY_SRC);
+  const test = "require('./helper').same(require('../dist/src/built').tax(2), 4); require('./helper').same(require('../src/direct').tax(2), 4);\n";
+  const { planted } = await rerunTier1(
+    { 'src/built.js': TIDY, 'src/direct.js': `${RERUN_FILES['src/pay.js']}exports.fee = (x) => x + 5;\n` },
+    { before: { ...b.files, 'src/built.js': RERUN_FILES['src/pay.js'], 'src/direct.js': RERUN_FILES['src/pay.js'], 'test/pay.test.js': test }, commands: { smoke: 'node build.js' }, config: { plantedBugs: { enabled: true, maxBugs: 4 } }, untouched: false },
+  );
+  assert.match(planted.detail, /^the tests noticed 2 of 4 .*Missed: `src\/direct\.js`:\d+ \([^)]*\), `src\/direct\.js`:\d+ \([^)]*\)$/);
+  assert.strictEqual(b.builds(), 1 + 4, 'unchanged, two bugs in one file, unchanged');
+});
+
+atest('NO BUILD — a base with another build command is always built with it', async () => {
+  // The new build hides the wrong answer. The old one does not.
+  const own = (smoke) => JSON.stringify({ commands: { install: 'node -v', smoke, test: 'node test/run.js' } });
+  const { old } = await rerunTier1(
+    { 'src/pay.js': WRONG_TAX, 'test/pay.test.js': `${DIST_TEST}// more\n`, 'easy.js': "require('fs').mkdirSync('dist/src', { recursive: true }); require('fs').writeFileSync('dist/src/pay.js', 'exports.tax = () => 4;');\n", 'felix.config.json': own('node easy.js') },
+    { before: { ...countedBuild(COPY_SRC).files, 'test/pay.test.js': DIST_TEST, 'felix.config.json': own('node build.js') }, commands: { smoke: 'node easy.js' }, untouched: false },
+  );
+  assert.strictEqual(old.status, 'fail', old.detail);
+});
+
+atest('NO BUILD — an old test that meets a new built helper is no false alarm, nor is a deleted one with no built copy', async () => {
+  const same = "if (require('../src/pay').tax(2) !== ";
+  const helped = await rerunTier1(
+    { 'test/want.js': 'exports.v = 4;\n', 'test/pay.test.js': `${same}require('../dist/test/want').v) process.exitCode = 1;\n` },
+    { before: { ...BUILT, 'test/want.js': 'module.exports = 4;\n', 'test/pay.test.js': `${same}require('../dist/test/want')) process.exitCode = 1;\n` }, commands: { smoke: 'node build.js' }, untouched: false },
+  );
+  assert.strictEqual(helped.old.status, 'pass', helped.old.detail);
+  const gone = await rerunTier1(
+    { 'test/two.test.js': null },
+    { before: { ...BUILT, 'test/two.test.js': PAY_TEST }, commands: { smoke: 'node build.js', testOne: 'node dist/{file}' }, fastMs: -1, untouched: false },
+  );
+  assert.strictEqual(gone.old.status, 'pass', gone.old.detail);
+});
+
+atest('OLD TESTS — documents and pictures are never held against a pass, and data nobody uses is named', async () => {
+  const more = { 'test/pay.test.js': `${PAY_TEST}// more\n` };
+  const run = (names, change = more) => {
+    const all = (text) => Object.fromEntries(names.map((n) => [n, text]));
+    return rerunTier1({ ...change, ...all('2\n') }, { before: all('1\n') });
+  };
+  const docs = ['test/README.md', 'test/notes.txt', 'test/shot.png'];
+  const quiet = await run(docs);
+  assert.strictEqual(quiet.old.status, 'pass');
+  assert.match(quiet.old.detail, /, and Felix checked that `test\/pay\.test\.js` was run$/);
+  assert.strictEqual((await run(docs, {})).old, undefined, 'nothing was shown, so nothing is said');
+  const data = await run(['test/a.json', 'test/b.yaml']);
+  assert.strictEqual(data.old.status, 'pass');
+  assert.match(data.old.detail, /checked that `test\/pay\.test\.js` was run; not shown to be used by the tests: `test\/a\.json`, `test\/b\.yaml`$/);
+  const only = await run(['test/a.json'], {});
+  assert.strictEqual(only.old.status, 'skip');
+  assert.strictEqual(only.old.detail, 'no answer: the test command does not run `test/a.json`, or runs a prebuilt copy');
+  const code = await run(['test/a.json', 'test/unused.js']);
+  assert.strictEqual(code.old.status, 'skip');
+  assert.match(code.old.detail, /does not run `test\/unused\.js`, or/);
+  // In a big change, data is never broken together with code, which would answer for it.
+  const many = Array.from({ length: 6 }, (_, i) => `test/m${i}.test.js`);
+  assert.match((await run([...many, 'test/a.json'])).old.detail, /not shown to be used by the tests: `test\/a\.json`$/);
+  // Data that is used, and changed along with the answer, still says so.
+  const wants = { 'test/want.json': '4\n', 'test/pay.test.js': PAY_TEST.replace('4', "require('./want.json')") };
+  const used = await rerunTier1({ 'src/pay.js': WRONG_TAX, 'test/want.json': '6\n' }, { before: wants });
+  assert.strictEqual(used.old.status, 'fail');
+  assert.strictEqual((await rerunTier1({ 'test/want.json': '4.0\n' }, { before: wants })).old.status, 'pass');
+});
+
 atest('OLD TESTS / PLANTED BUGS — every run is setup, then build, then tests, and stops at the first of them to fail', async () => {
   const dir = tmpdir();
   const log = path.join(dir, 'steps.txt');
-  // Notes its letter, then runs the file it was given. The build runs the test too, so it is the
-  // first to fail on a planted bug or a broken test, and nothing may follow it.
-  fs.writeFileSync(path.join(dir, 'step.js'), `require('fs').appendFileSync(${JSON.stringify(log)}, process.argv[2]);\nif (process.argv[3]) require(require('path').resolve(process.argv[3]));\n`);
+  // Notes its letter, then runs the file it was given. The tests run a built copy. The build runs the
+  // test too, so it is the first to fail on a planted bug or a broken test, and nothing may follow it.
+  fs.writeFileSync(path.join(dir, 'step.js'), `require('fs').appendFileSync(${JSON.stringify(log)}, process.argv[2]);\nif (process.argv[2] === 'b') for (const d of ['src', 'test']) require('fs').cpSync(d, 'dist/' + d, { recursive: true });\nif (process.argv[3]) require(require('path').resolve(process.argv[3]));\n`);
   const step = `node "${path.join(dir, 'step.js').replace(/\\/g, '/')}"`;
   const { old, planted } = await rerunTier1({ 'src/pay.js': RERUN_FILES['src/pay.js'].replace('x * 2', '2 * x'), 'test/pay.test.js': `${PAY_TEST}// more\n` }, {
-    commands: { preTest: `${step} p`, smoke: `${step} b test/pay.test.js`, test: `${step} w`, testOne: `${step} t {file}` },
+    commands: { preTest: `${step} p`, smoke: `${step} b test/pay.test.js`, test: `${step} w`, testOne: `${step} t dist/{file}` },
+    before: { '.gitignore': 'dist\n' }, untouched: false,
     config: { plantedBugs: { enabled: true, maxBugs: 1 } }, fastMs: -1,
   });
   assert.deepStrictEqual([old.status, planted.status], ['pass', 'pass']);
   const said = fs.readFileSync(log, 'utf8');
-  // The normal run, the old test, the old test broken, unchanged, a planted bug, unchanged.
+  // The normal run. The old test and its break with no build, which nobody notices, then both with one.
+  // Then unchanged code with a build and without, the changed file broken with none, a bug, unchanged.
   assert.strictEqual(said.slice(0, 4), 'pbwt', 'the order the normal run uses');
-  assert.strictEqual(said.slice(4), 'pbt' + 'pb' + 'pbt' + 'pb' + 'pbt');
+  assert.strictEqual(said.slice(4), ['pt', 'pt', 'pbt', 'pb', 'pbt', 'pt', 'pt', 'pb', 'pbt'].join(''));
 });
 
 atest('OLD TESTS — the setup step runs again on the old tests, and before every run after that', async () => {

@@ -343,9 +343,7 @@ async function runPlantedBugs(plan, ctx) {
   const started = Date.now();
   const skip = (why) => ({ row: row(NAME, 'skip', `did not run: ${why}`), clean: true });
 
-  // The setup step and the build again every time, or the tests could run a copy made before the bug.
-  const setup = setupSteps(ctx, ctx);
-  let steps = [...setup, { cmd: test, timeoutMs: timeouts.testMs || 600000 }];
+  let tests = [{ cmd: test, timeoutMs: timeouts.testMs || 600000 }];
   let usual = testMs; // what one round of tests takes when nothing is wrong
   let scope = '';
   if (!fast) {
@@ -356,7 +354,7 @@ async function runPlantedBugs(plan, ctx) {
         ? 'the suite is too slow to run again and no test file this change edits passes on its own'
         : 'the suite is too slow to run again and this change edits no test file');
     }
-    steps = [...setup, ...files.map((f) => ({ cmd: oneFile(testOne, f), timeoutMs: timeouts.testOneMs || 180000 }))];
+    tests = files.map((f) => ({ cmd: oneFile(testOne, f), timeoutMs: timeouts.testOneMs || 180000 }));
     usual = files.reduce((sum, f) => sum + targeted.get(f).ms, 0);
     scope = `, running only the ${files.length} test file${files.length === 1 ? '' : 's'} it edits`;
   }
@@ -364,13 +362,32 @@ async function runPlantedBugs(plan, ctx) {
   const timeLeft = () => plan.budgetMs - (Date.now() - started);
   const noTime = 'the time allowed ran out before the first one';
 
+  // Each round is the setup step, the build and the tests, or the tests could run a copy made before the
+  // bug. `quick` leaves out the build, for files the tests are seen to read directly.
+  const full = [...setupSteps(ctx, ctx), ...tests];
+  const quick = [...setupSteps({ preTest: ctx.preTest }, ctx), ...tests];
+  const build = full.length > quick.length;
+
   // The unchanged code first, the same way. If that fails, every mistake would look noticed.
   const first = timeLeft();
   if (first < usual) return skip(noTime);
-  const control = await runSteps(steps, { ...ctx, limitMs: first });
-  if (!control.ok) return skip(control.outOfTime ? noTime : NOT_TWICE);
-  if (setup.length) usual = Math.max(usual, control.ms); // only now is the time for the setup known
-  const patience = Math.max(10000, usual * 5); // a mistake that loops for ever must not eat the budget
+  const times = new Map(); // steps -> what a round of them takes when nothing is wrong
+  /** Run the unchanged code. How long it takes is only known afterwards, so only the budget limits it. */
+  const unchanged = async (steps) => {
+    const r = await runSteps(steps, { ...ctx, limitMs: timeLeft() });
+    times.set(steps, steps.length > tests.length ? Math.max(usual, r.ms) : usual);
+    return r;
+  };
+  const patienceFor = (steps) => Math.max(10000, times.get(steps) * 5); // a mistake that loops for ever must not eat the budget
+  // Without the build first, unless the old tests left something else in the built folder. Succeeding
+  // here is what lets a failure without the build mean something later on.
+  let mayAsk = false;
+  if (build && !ctx.built) mayAsk = (await unchanged(quick)).ok;
+  if (!mayAsk) {
+    const control = await unchanged(full);
+    if (!control.ok) return skip(control.outOfTime ? noTime : NOT_TWICE);
+    if (build && ctx.built) mayAsk = (await unchanged(quick)).ok;
+  }
 
   const missed = [];
   let planted = 0;
@@ -380,52 +397,96 @@ async function runPlantedBugs(plan, ctx) {
   let unsafe = false;
   const swap = createSwap(ctx.root);
   logger.step('T1', `${NAME}: up to ${plan.bugs.length} in the changed lines`);
-  for (const bug of plan.bugs) {
+  /**
+   * Run the tests with one file changed by `make`, and put it back. Null when there is no answer:
+   * no time, or a file that cannot be changed, or one the build step has rewritten.
+   */
+  let over = false;
+  const withChange = async (file, make, steps) => {
     const left = timeLeft();
-    if (left < usual * 2 || left <= 0) break; // this one, and the unchanged tests again at the end
-    tried++;
+    const patience = patienceFor(steps);
+    if (left < times.get(steps) * 2 || left <= 0) { over = true; return null; } // this, and the unchanged tests at the end
     try {
-      const data = swap.read(bug.file);
-      const text = plan.texts.get(bug.file);
+      const data = swap.read(file);
       const now = data && data.toString('utf8');
       // A build step may have rewritten it. What the tests saw is then not what git has.
-      if (!now || plain(now) !== plain(text)) { altered++; continue; }
-      swap.put(bug.file, Buffer.from(withBug(now, bug)));
+      if (!now || plain(now) !== plain(plan.texts.get(file))) return null;
+      swap.put(file, make(now));
       const r = await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) });
       // Out of budget is not the same as noticed. Only a real wait counts as a hang.
-      if (r.outOfTime && left < patience) { tried--; break; }
-      planted++;
-      if (r.ok) missed.push(bug);
+      if (r.outOfTime && left < patience) { over = true; return null; }
+      return r;
     } catch (e) {
       logger.warn(`${NAME}: ${e.message}`);
       if (!(e instanceof SwapError)) throw e;
       unsafe = true;
+      return null;
     } finally {
       try { swap.restore(); } catch (e) {
         clean = false;
         logger.warn(`${NAME}: ${e.message}`);
       }
     }
-    if (unsafe || !clean) break;
+  };
+  let stale = false; // the built folder has a bug in it
+  const stop = () => over || unsafe || !clean;
+  const breakIt = (file) => (now) => breakFile(file, Buffer.from(now));
+  const plant = async (bug, steps) => {
+    const r = await withChange(bug.file, (now) => Buffer.from(withBug(now, bug)), steps);
+    if (over) return;
+    tried++;
+    if (!r) { if (!unsafe) altered++; return; }
+    planted++;
+    if (steps === full) stale = true;
+    if (r.ok) missed.push(bug);
+  };
+
+  // Do the tests read this file itself, or a built copy? Break it, do not build, and see. A test may
+  // well come straight from the source while the code it tests comes from the built folder, so this is
+  // asked of every file that gets a bug. Those that need no build go first, while the built folder
+  // still holds the unchanged code: after a build with a bug in it, every quick run would find that one.
+  const direct = new Map();
+  const later = [];
+  for (const bug of plan.bugs) {
+    if (stop()) break;
+    if (mayAsk && !direct.has(bug.file)) {
+      const r = await withChange(bug.file, breakIt(bug.file), quick);
+      if (stop()) break;
+      direct.set(bug.file, Boolean(r && !r.ok));
+    }
+    if (direct.get(bug.file)) await plant(bug, quick);
+    else later.push(bug);
+  }
+  if (later.length && !stop() && !times.has(full)) {
+    const again = await unchanged(full);
+    if (again.outOfTime) over = true;
+    else if (!again.ok) return skip(NOT_TWICE);
+  }
+  for (const bug of later) {
+    if (stop()) break;
+    await plant(bug, full);
   }
 
   // A test cut short by a mistake may not clean up, and then every later mistake looks noticed too.
   let unsure = '';
   if (clean && planted > missed.length) {
     const left = timeLeft();
+    const steps = stale || !mayAsk ? full : quick;
+    const patience = patienceFor(steps);
     const last = await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) });
     if (last.outOfTime && left < patience) unsure = '. Time ran out before Felix could check that no planted bug left a mess that made later ones look noticed';
     else if (!last.ok) return skip(LEFTOVERS);
   }
 
-  // Not one noticed: are these tests blind, or do they never run this code at all?
+  // Not one noticed: are these tests blind, or do they never run this code at all? A file they were
+  // seen to read has answered that already.
   let neverRun = false;
   const hit = [...new Set(missed.map((b) => b.file))];
-  if (clean && planted && planted === missed.length) {
+  if (clean && planted && planted === missed.length && !hit.some((f) => direct.get(f))) {
     const left = timeLeft();
     try {
       for (const file of hit) swap.put(file, breakFile(file, swap.read(file)));
-      neverRun = (await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) })).ok;
+      neverRun = (await runSteps(full, { ...ctx, limitMs: Math.min(left, patienceFor(full)) })).ok;
     } catch (e) {
       logger.warn(`${NAME}: ${e.message}`);
     } finally {

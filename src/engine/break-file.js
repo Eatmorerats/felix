@@ -43,4 +43,9 @@ function breakFile(file, data) {
   return Buffer.from((make && make(data.toString('utf8'))) || `{[( ${WHY}\n`);
 }
 
-module.exports = { breakFile };
+// Nothing a test can fail on, as a rule, so never broken and never held against a pass.
+const PROSE = /\.(mdx?|txt|rst|png|jpe?g|gif|svg|ico|webp|avif|bmp|tiff?)$/i;
+// What tests read rather than run. Anything not listed here counts as test code.
+const DATA = /\.(jsonc?|json5|jsonl|ndjson|ya?ml|csv|tsv|snap|xml|html?|toml|ini|cfg|env|lock|log|pdf|xlsx?|docx?|zip|gz|bin|dat|golden)$/i;
+
+module.exports = { breakFile, PROSE, DATA };

@@ -907,11 +907,17 @@ cannot run twice in one folder, and the row says it cannot tell instead of warni
 **A pass is earned.** When the old tests succeed, Felix breaks each one on purpose and checks that the
 command now fails: one at a time up to 5 files, or in 5 groups when there are more. If nobody notices,
 the command does not run that file, or runs a copy built earlier, and the row says "no answer" instead
-of passing. So a pass costs two to six more test runs, and a fail costs two.
+of passing. So a pass costs two to six more test runs, and a fail usually two.
 
-`commands.preTest` and the build (`commands.smoke`) run again before every one of those runs, so tests
-that use a compiled copy get a fresh one. Which files are tests, and the old commands, are read from
-the base branch.
+Documents and pictures (`.md`, `.txt`, `.png` and so on) are never broken. A data file (JSON, YAML, CSV,
+a snapshot) that nobody notices does not stop a pass when test code was seen to run, but the row names
+it as "not shown to be used by the tests". Test code nobody notices always means "no answer".
+
+`commands.preTest` runs again before every one of those runs. So does the build (`commands.smoke`),
+unless the tests can do without it: Felix first tries with no build, and when the commands succeed and
+then fail for every broken file, they read the test files directly and no build is needed. Tests that
+use a compiled copy get a fresh one each time. Which files are tests, and the old commands, are read
+from the base branch, and when the base has other commands Felix always builds.
 
 What it does not do:
 
@@ -957,8 +963,10 @@ What it does not do:
   an answer worked out by someone else catches it.
 - If the suite takes over 30 seconds, only the test files the PR touches are run.
 - The tests may run a compiled copy only if `commands.preTest`, `commands.smoke` or `commands.test`
-  makes it. Felix builds again for every bug, so a slow build leaves time for fewer. A copy made by
-  anything else, such as the install step, never gets the bug, and the row says so.
+  makes it. Felix asks once for each changed file, by breaking it and not building. If the tests notice,
+  they read that file directly and bugs in it need no build. If not, it builds again for every bug, so
+  a slow build leaves time for fewer. A copy made by anything else, such as the install step, never gets
+  the bug, and the row says so.
 - In a very large PR it looks at only some of the changed files, and names ones it did not examine.
 - It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
   Felix changes files.
