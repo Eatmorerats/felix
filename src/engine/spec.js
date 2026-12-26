@@ -44,37 +44,57 @@ function linkedIssueNumbers(prBody = '') {
   return [...nums];
 }
 
-/** Extract discrete criteria lines from a markdown blob. */
+// What ends a list item that has run onto another line: a blank line, a quote, a table row, a code
+// fence, an HTML comment or a horizontal rule. Headings and new items are handled before this.
+const ITEM_END = /^$|^(?:>|\||```|~~~|<!--|(?:[-*_]\s*){3,}$)/;
+
+/**
+ * Extract the criteria from a markdown blob.
+ *
+ * An item can run on over INDENTED lines, and GitHub shows it as one sentence. Reading only its first
+ * line put half a sentence in front of the judge: a real one ended at "emits **no**". Text that is not
+ * indented is left out, so a remark typed straight under a list never becomes part of a criterion.
+ */
 function extractCriteria(text = '') {
   if (!text) return [];
   const lines = text.split(/\r?\n/);
   const out = [];
   let inSection = false;
   let sawAnyHeading = false;
+  let open = false; // the last line belonged to the last criterion taken
 
   for (const raw of lines) {
     const line = raw.trim();
-    if (/^#{1,6}\s/.test(line) || /^\*\*.+\*\*:?$/.test(line)) {
+    const wasOpen = open;
+    open = false;
+    // Indented under an item that is still open: more of that item, even when it is all bold and
+    // would otherwise read as a heading.
+    const more = wasOpen && /^(?:\s{2,}|\t)/.test(raw);
+    if (/^#{1,6}\s/.test(line) || (!more && /^\*\*.+\*\*:?$/.test(line))) {
       inSection = CRITERIA_HEADING.test(line);
       if (CRITERIA_HEADING.test(line)) sawAnyHeading = true;
       continue;
     }
     // Checkbox / bullet items.
-    const item = line.match(/^[-*]\s+(?:\[[ xX]\]\s+)?(.+)$/) || line.match(/^\d+[.)]\s+(.+)$/);
+    const item = line.match(/^[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/) || line.match(/^\d+[.)]\s+(.+)$/);
     if (item) {
       const txt = item[1].trim();
       // If we found a criteria heading, only take items under it; otherwise take
       // checkbox items anywhere (they almost always express requirements).
-      const isCheckbox = /^[-*]\s+\[[ xX]\]/.test(line);
+      const isCheckbox = /^[-*+]\s+\[[ xX]\]/.test(line);
       if ((sawAnyHeading && inSection) || (!sawAnyHeading && isCheckbox)) {
         // A MINIMUM of 4 characters, and there is deliberately no maximum here — a single
         // source cannot know what the merged set costs. The maximum is enforced once, on the
-        // merged set, in buildSpec.
-        if (txt.length > 3) out.push(txt);
+        // merged set, in buildSpec. Both are asked once the item is whole.
+        out.push(txt);
+        open = true;
       }
+    } else if (more && !ITEM_END.test(line)) {
+      out[out.length - 1] += ` ${line}`;
+      open = true;
     }
   }
-  return dedupe(out);
+  return dedupe(out.filter((c) => c.length > 3));
 }
 
 /**

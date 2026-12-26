@@ -6094,6 +6094,42 @@ test('BASE SENTINEL — action.yml runs only its own step in that mode, with no 
   assert.ok(!/api-key|API_KEY|SUPABASE/.test(own));
 });
 
+console.log('criteria written over several lines');
+const { specFingerprint } = require('../src/engine/spec');
+const AC = (...lines) => ['## Acceptance criteria', '', ...lines].join('\n');
+test('WRAPPED — a criterion over several indented lines is read whole', () => {
+  assert.deepStrictEqual(extractCriteria(AC(
+    '- [ ] With no earnings date, `auto_exit` emits **no**', '      exit order and logs', '      the reason once', '- [ ] Next one',
+  )), ['With no earnings date, `auto_exit` emits **no** exit order and logs the reason once', 'Next one']);
+  assert.deepStrictEqual(extractCriteria(AC('- first half', '\tsecond half', '1. a numbered', '   one')), ['first half second half', 'a numbered one']);
+  assert.deepStrictEqual(extractCriteria('- [ ] no heading at all,\r\n  still whole\r\n'), ['no heading at all, still whole']);
+});
+test('WRAPPED — the judge is shown the whole criterion', () => {
+  const spec = buildSpec({ title: 't', body: AC('- [ ] The total is never', '  below zero') }, [], []);
+  assert.match(buildPrompt({ prTitle: 't', criteria: spec.criteria, diff: '', tier1: [] }), /The total is never below zero/);
+});
+test('WRAPPED — these end a criterion', () => {
+  for (const end of ['', '### Notes', '- another item', '> a quote', '| a | table |', '```js', '~~~', '<!-- hidden -->', '---', '* * *']) {
+    const [first] = extractCriteria(AC('- the criterion', end && `  ${end}`, '  later words'));
+    assert.strictEqual(first, 'the criterion', JSON.stringify(end));
+  }
+  assert.deepStrictEqual(extractCriteria(AC('- the criterion', '**Notes**', '  later words', '- not a criterion')), ['the criterion']);
+});
+test('WRAPPED — length is judged on the whole item, and other sections stay out', () => {
+  assert.deepStrictEqual(extractCriteria(AC('- All', '  tests pass', '- abc')), ['All tests pass']);
+  assert.deepStrictEqual(extractCriteria(AC('- must go', '  **never below zero**', '- next one')), ['must go **never below zero**', 'next one']);
+  assert.deepStrictEqual(extractCriteria('## Notes\n- a note\n  more note\n## Acceptance criteria\n- real one'), ['real one']);
+});
+test('WRAPPED — one-line criteria and their fingerprint are unchanged, and re-wrapping changes nothing', () => {
+  const print = (body) => specFingerprint(buildSpec({ title: 't', body }, [], []).criteria);
+  const one = print(AC('- [ ] The total is never below zero', '- [ ] The tests pass'));
+  assert.strictEqual(print(AC('- [ ] The total is never', '      below zero', '- [ ] The tests', '  pass')), one);
+  assert.strictEqual(one, 'db9b9f4e3fcf859156ce5b15972015643b9d6526a2747212bac8c4d0b84333db');
+});
+test('WRAPPED — a list item that starts with a plus sign counts', () => {
+  assert.deepStrictEqual(extractCriteria(AC('+ [ ] with a box', '+ without one')), ['with a box', 'without one']);
+});
+
 // Run the deferred async tests (judge wire-contract) after the sync suite, then tally.
 (async () => {
   if (asyncTests.length) console.log('async — judge wire contract (R2b) + clean-env call sites');
