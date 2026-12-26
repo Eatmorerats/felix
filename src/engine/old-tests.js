@@ -251,16 +251,18 @@ async function runOldTests(plan, ctx) {
     // Removals first: on a disk that ignores case, a file renamed only by case is the same file.
     for (const p of [...plan.put].sort((a, b) => (a.data ? 1 : 0) - (b.data ? 1 : 0))) swap.put(p.file, p.data, p.mode);
     // The setup step again, now with the old files: it may build the copy the tests really run.
-    ran = await go([...setupStep(plan.preTest, ctx.timeouts), ...work.steps], { keepGoing: true });
+    ran = await go([...setupStep(plan.preTest, ctx.timeouts), ...work.steps], { keepGoing: true, nameFailures: true });
   } catch (e) {
     logger.warn(`${NAME}: ${e.message}`);
     problem = e;
   }
+  // Which answers changed is what a person needs to decide. For the comment: the judge never sees it.
+  const warn = (detail) => ({ ...say('fail', detail, ran.output), ...(ran.failures ? { failures: ran.failures } : {}) });
   if (ran && ran.stuck && ran.outOfTime) return { row: say('skip', OUT_OF_TIME), clean: false };
   if (ran && ran.stuck) {
     // A container that outlived its time limit could swap a folder for a link while Felix writes, so
     // the files stay as they are. The whole folder is thrown away at the end of the run anyway.
-    return { row: say('fail', `${describe(plan, ran, work, ctx.files)}. It ran under docker and may still be running, so nothing more was done in this folder`, ran.output), clean: false };
+    return { row: warn(`${describe(plan, ran, work, ctx.files)}. It ran under docker and may still be running, so nothing more was done in this folder`), clean: false };
   }
   try { swap.restore(); } catch (e) {
     clean = false;
@@ -280,7 +282,7 @@ async function runOldTests(plan, ctx) {
   else {
     // Only with every file back: otherwise it would not be the pull request's own tests that ran.
     if (clean) again = await ownTestsAgain(plan, { whole: work.whole, failed: ran.failed }, ctx, go);
-    if (!again || again.ok) result = say('fail', describe(plan, ran, work, ctx.files), ran.output);
+    if (!again || again.ok) result = warn(describe(plan, ran, work, ctx.files));
     else result = say('skip', again.outOfTime ? OUT_OF_TIME : NOT_TWICE);
     if (again && again.stuck) clean = false;
   }

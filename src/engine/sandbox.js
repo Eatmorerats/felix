@@ -12,6 +12,7 @@ const path = require('path');
 const { run } = require('./util/exec');
 const { buildCleanEnv } = require('./util/env');
 const { logger } = require('./util/logger');
+const { removeWorktree } = require('./util/worktree');
 
 /**
  * @param {object} opts
@@ -86,7 +87,7 @@ async function createSandbox({ repoPath, headSha, prNumber, baseRef, baseSha, to
 
   // Remove a stale worktree at the same path, then add fresh. BOTH get the clean env: `add`
   // runs the repo's post-checkout hook (see util/env.js), and neither needs credentials.
-  await runFn(`git worktree remove --force "${dir}" || true`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
+  await removeWorktree({ dir, repoPath, env: cleanEnv, run: runFn });
   const add = await runFn(`git worktree add --detach --force "${dir}" ${headSha}`, {
     cwd: repoPath, env: cleanEnv, timeoutMs: 120000,
   });
@@ -97,7 +98,7 @@ async function createSandbox({ repoPath, headSha, prNumber, baseRef, baseSha, to
 
   const teardown = async () => {
     try {
-      await runFn(`git worktree remove --force "${dir}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
+      await removeWorktree({ dir, repoPath, env: cleanEnv, run: runFn });
     } catch (e) {
       logger.warn(`sandbox teardown: ${e.message}`);
     }
@@ -193,7 +194,7 @@ async function createLocalSandbox({ repoPath, sha, rootDir, deps = {} }) {
   const dir = path.join(base, `preflight-${sha.slice(0, 8)}`);
   const cleanEnv = buildCleanEnv();
 
-  await runFn(`git worktree remove --force "${dir}" || true`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
+  await removeWorktree({ dir, repoPath, env: cleanEnv, run: runFn });
   const add = await runFn(`git worktree add --detach --force "${dir}" ${sha}`, {
     cwd: repoPath, env: cleanEnv, timeoutMs: 120000,
   });
@@ -207,7 +208,7 @@ async function createLocalSandbox({ repoPath, sha, rootDir, deps = {} }) {
     cleanEnv,
     async teardown() {
       try {
-        await runFn(`git worktree remove --force "${dir}"`, { cwd: repoPath, env: cleanEnv, timeoutMs: 60000 });
+        await removeWorktree({ dir, repoPath, env: cleanEnv, run: runFn });
       } catch (e) {
         logger.warn(`sandbox teardown: ${e.message}`);
       }

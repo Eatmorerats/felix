@@ -97,6 +97,27 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       throw new Error(`${owner}/${repo} has more open pull requests into ${base} than Felix will page through (${prs.length}+).`);
     },
 
+    /**
+     * The pull requests merged into one base branch most recently, newest merge first. GitHub can
+     * only sort by last update, and a comment on an old one moves it up. Nothing on a later page was
+     * merged after the last update on this one, so once every merge kept is at least that new, no
+     * unread page can hold a newer one.
+     */
+    async listMergedPRs(owner, repo, base, max = 10) {
+      const merged = new Map(); // by number: an update between two pages can show one PR on both
+      for (let page = 1; page <= 3; page++) {
+        const batch = await gh(`/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`);
+        if (!batch) throw new Error(`Could not list merged pull requests for ${owner}/${repo} (not found, or no access).`);
+        for (const pr of batch) if (pr && pr.merged_at) merged.set(pr.number, pr);
+        const newest = [...merged.values()].sort((a, b) => Date.parse(b.merged_at) - Date.parse(a.merged_at)).slice(0, max);
+        if (batch.length < 100) return newest;
+        const readBackTo = Date.parse((batch[batch.length - 1] || {}).updated_at); // NaN compares false: read on
+        if (newest.length >= max && Date.parse(newest[max - 1].merged_at) >= readBackTo) return newest;
+      }
+      // A partial list could name the wrong pull request as the last one merged, so say so instead.
+      throw new Error(`Could not tell which pull requests merged into ${base} last from the 300 closed ones updated most recently.`);
+    },
+
     /** The latest check run of one name on a commit, or null when there is none. */
     async getCheckRun(owner, repo, sha, name) {
       const list = await gh(`/repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100`);

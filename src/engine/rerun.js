@@ -17,7 +17,9 @@ const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
 const { buildCleanEnv } = require('./util/env');
 const { wrapCommand } = require('./isolation');
+const { isFailureLine, readFailures } = require('./failed-tests');
 
+const MAX_LISTED = 20;     // failing tests kept on a row
 const FAST_MS = 30000;     // a suite this quick is simply run again, whole
 const MAX_ONE_FILES = 10;  // otherwise one test file at a time, up to this many
 
@@ -130,21 +132,38 @@ function oneFile(testOne, file, platform = process.platform) {
 }
 
 /**
+ * The failing tests of several commands as one list, in the shape failed-tests.js gives for one. A
+ * command that failed without naming a test (null) means the count could be short, so it says so.
+ */
+function joinFailures(lists) {
+  const read = lists.filter(Boolean);
+  if (!read.length) return null;
+  const atLeast = read.length < lists.length || read.some((f) => f.atLeast);
+  return {
+    total: read.reduce((sum, f) => sum + f.total, 0),
+    ...(atLeast ? { atLeast } : {}),
+    list: read.flatMap((f) => f.list).slice(0, MAX_LISTED),
+  };
+}
+
+/**
  * Run commands in turn, jailed and without network exactly like the test step, until one fails or
  * all are done.
  *
  * @param {Array<{cmd:string, timeoutMs:number, first?:boolean}>} steps  nothing follows a failed `first`
  * @param {number} [limitMs]  a ceiling on the whole lot, on top of each step's own
  * @returns {Promise<{ok:boolean, failed:Array, timedOut:boolean, outOfTime:boolean, stuck:boolean,
- *   how:string, output:string, ms:number}>}
+ *   how:string, output:string, ms:number, failures?:object}>}
  *   `failed` holds the steps that did not pass, and `how` says what happened to the first.
  *   `outOfTime`: cut off by limitMs, not by a step's own limit. `stuck`: a step timed out under docker,
  *   where the container may still be running, so the caller must not write to the sandbox again.
+ *   `failures`: with `nameFailures`, which tests failed and what each got, for the comment only.
  */
-async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGoing = false }) {
+async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGoing = false, nameFailures = false }) {
   const started = Date.now();
   const said = { good: [], bad: [] };
   const failed = [];
+  const named = [];
   let bad = null;
   let outOfTime = false;
   let stuck = false;
@@ -157,11 +176,12 @@ async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGo
       break;
     }
     const ms = Math.min(step.timeoutMs, left);
-    const r = await run(wrapCommand(step.cmd, { isolation, cwd, network: 'deny' }), { cwd, env, timeoutMs: ms });
+    const r = await run(wrapCommand(step.cmd, { isolation, cwd, network: 'deny' }), { cwd, env, timeoutMs: ms, ...(nameFailures ? { keepFailure: isFailureLine } : {}) });
     const ok = r.code === 0 && !r.timedOut;
     said[ok ? 'good' : 'bad'].push(r.combined);
     if (ok) continue;
     failed.push(step);
+    if (nameFailures) named.push(readFailures(r.failureLines));
     if (!bad) bad = { timedOut: r.timedOut, how: r.timedOut ? `timed out after ${ms}ms` : `exit ${r.code} in ${r.durationMs}ms` };
     outOfTime = r.timedOut && ms < step.timeoutMs;
     stuck = r.timedOut && isolation.mode === 'docker';
@@ -169,10 +189,10 @@ async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGo
   }
   // Failures last, because the end is what survives the cut.
   const output = tail([...said.good, ...said.bad].join('\n'), 4000);
-  return { ok: !bad, failed, timedOut: false, how: '', ...bad, outOfTime, stuck, output, ms: Date.now() - started };
+  return { ok: !bad, failed, timedOut: false, how: '', ...bad, outOfTime, stuck, output, ms: Date.now() - started, ...(nameFailures ? { failures: joinFailures(named) } : {}) };
 }
 
 module.exports = {
   FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, rootFiles, testMatcher, inTestTree,
-  shown, nameSome, row, isPlain, oneFile, runSteps,
+  shown, nameSome, row, isPlain, oneFile, joinFailures, runSteps,
 };

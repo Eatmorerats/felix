@@ -11,6 +11,7 @@ const { resolveOldTests, resolvePlantedBugs } = require('./config');
 const { FAST_MS, changesBetween, testMatcher, row } = require('./rerun');
 const oldTests = require('./old-tests');
 const plantedBugs = require('./planted-bugs');
+const { LABELS, createClock } = require('./timing');
 const { logger } = require('./util/logger');
 
 /**
@@ -48,7 +49,7 @@ function planReruns({ root, oldSha, headSha, config, files }) {
 }
 
 /** Run whichever checks have a plan, old tests first. Only call this when the tests passed. */
-async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = [], ...rest }) {
+async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = [], clock = createClock(), ...rest }) {
   const c = config.commands || {};
   const ctx = {
     ...rest, testMs, fast: testMs <= fastMs, timeouts: config.timeouts || {},
@@ -62,9 +63,9 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
   const docker = rest.isolation.mode === 'docker';
   const timedOut = docker && earlier.some((r) => r.timedOut);
   ctx.more = Boolean(plans.planted && !plans.planted.skip && !docker);
-  for (const [plan, name, start] of [
-    [plans.old, oldTests.NAME, oldTests.runOldTests],
-    [plans.planted, plantedBugs.NAME, plantedBugs.runPlantedBugs],
+  for (const [plan, name, start, label] of [
+    [plans.old, oldTests.NAME, oldTests.runOldTests, LABELS.oldTests],
+    [plans.planted, plantedBugs.NAME, plantedBugs.runPlantedBugs, LABELS.plantedBugs],
   ]) {
     if (!plan) continue;
     if (plan.skip) { rows.push(row(name, 'skip', plan.skip)); continue; }
@@ -79,7 +80,7 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
     // Files left behind by the check before would be tested as if the pull request wrote them.
     if (!clean) { rows.push(row(name, 'skip', 'did not run: files the last check changed could not be put back')); continue; }
     try {
-      const done = await start(plan, ctx);
+      const done = await clock.time(label, () => start(plan, ctx));
       clean = done.clean;
       rows.push(done.row);
     } catch (e) {
