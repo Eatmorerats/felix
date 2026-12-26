@@ -104,12 +104,12 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
      * unread page can hold a newer one.
      */
     async listMergedPRs(owner, repo, base, max = 10) {
-      const merged = [];
+      const merged = new Map(); // by number: an update between two pages can show one PR on both
       for (let page = 1; page <= 3; page++) {
         const batch = await gh(`/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`);
         if (!batch) throw new Error(`Could not list merged pull requests for ${owner}/${repo} (not found, or no access).`);
-        merged.push(...batch.filter((pr) => pr && pr.merged_at));
-        const newest = [...merged].sort((a, b) => Date.parse(b.merged_at) - Date.parse(a.merged_at)).slice(0, max);
+        for (const pr of batch) if (pr && pr.merged_at) merged.set(pr.number, pr);
+        const newest = [...merged.values()].sort((a, b) => Date.parse(b.merged_at) - Date.parse(a.merged_at)).slice(0, max);
         if (batch.length < 100) return newest;
         const readBackTo = Date.parse((batch[batch.length - 1] || {}).updated_at); // NaN compares false: read on
         if (newest.length >= max && Date.parse(newest[max - 1].merged_at) >= readBackTo) return newest;
