@@ -43,10 +43,11 @@ function parseAddedLines(patch) {
   const added = new Set();
   if (!patch || typeof patch !== 'string') return added;
   let newLine = 0;
+  let inHunk = false; // `+++` and `---` are file headers only before the first hunk. After it, code.
   for (const line of patch.split('\n')) {
     const h = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-    if (h) { newLine = parseInt(h[1], 10); continue; }
-    if (line.startsWith('+++') || line.startsWith('---')) continue;
+    if (h) { newLine = parseInt(h[1], 10); inHunk = true; continue; }
+    if (!inHunk) continue;
     if (line.startsWith('\\')) continue; // "\ No newline at end of file" — not a real line
     if (line.startsWith('+')) { added.add(newLine); newLine++; }
     else if (line.startsWith('-')) { /* old-file only — no new-line advance */ }

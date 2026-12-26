@@ -11,7 +11,6 @@ const { StringDecoder } = require('string_decoder');
 
 const MAX_CAPTURE = 200 * 1024; // 200 KB per stream, then truncate
 const MAX_LINE = 64 * 1024;     // an unfinished line longer than this is dropped
-const MAX_KEPT_CHARS = 500;
 const MAX_KEPT_LINES = 51;      // one more than test-count.js accepts, so it can say "too many"
 
 /**
@@ -25,7 +24,7 @@ function lineWatcher(keepLine, kept) {
   let overlong = false;
   const offer = () => {
     const line = pending.replace(/\r$/, '');
-    if (!overlong && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim().slice(0, MAX_KEPT_CHARS));
+    if (!overlong && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim());
     pending = '';
     overlong = false;
   };

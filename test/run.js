@@ -2635,6 +2635,10 @@ test('parseAddedLines: only + lines count; deletions do not advance, context doe
   const added = parseAddedLines(patch);
   assert.deepStrictEqual([...added].sort((a, b) => a - b), [11, 12]);
 });
+test('parseAddedLines: an added line that starts with ++ is a line, not a file header', () => {
+  const patch = ['--- a/x.js', '+++ b/x.js', '@@ -1,3 +1,4 @@', ' let i = 0;', '+++i;', '---j;', '+const k = 1;', ' done();'].join('\n');
+  assert.deepStrictEqual([...parseAddedLines(patch)], [2, 3]);
+});
 test('parseAddedLines: empty / missing patch ⇒ empty set (no throw)', () => {
   assert.strictEqual(parseAddedLines('').size, 0);
   assert.strictEqual(parseAddedLines(undefined).size, 0);
@@ -6223,11 +6227,17 @@ atest('run() keepLine: a line split across chunks, \\r\\n, split characters and 
   assert.deepStrictEqual(r.keptLines.sort(), ['Tests  12 passed (12)', 'last on stderr', 'é end']);
 });
 
-atest('run() keepLine: drops an endless line, caps length and count, and changes nothing without it', async () => {
+atest('run() keepLine: a long summary line is counted in full', async () => {
+  const body = "console.log('Tests:' + ' '.repeat(600) + '1 passed, 1 total'); console.log('Tests:       3 passed, 3 total');";
+  const r = await runScript(body, { keepLine: isSummaryLine });
+  assert.strictEqual(parseTestCount(r.keptLines).ran, 4);
+});
+
+atest('run() keepLine: drops an endless line, caps the count, and changes nothing without it', async () => {
   const body = `process.stdout.write('a'.repeat(300000) + '\\n' + 'b'.repeat(1000) + '\\n' + 'c\\n'.repeat(80));`;
   const r = await runScript(body, { keepLine: () => true });
   assert.strictEqual(r.keptLines.length, 51);
-  assert.strictEqual(r.keptLines[0], 'b'.repeat(500), 'the 300 KB line is dropped, the next one cut to 500');
+  assert.strictEqual(r.keptLines[0], 'b'.repeat(1000), 'the 300 KB line is dropped, the next one kept whole');
   const plain = await runScript(body);
   assert.ok(!('keptLines' in plain));
   assert.strictEqual(plain.code, r.code);
@@ -6498,9 +6508,12 @@ atest('run(): an unmerged PR and a non-final head are ignored', async () => {
 
 atest('listMergedPRs reads on past closed-but-unmerged pages, and never calls a cut-off list empty', async () => {
   const real = globalThis.fetch;
+  let asked = [];
   const pages = async (list) => {
+    asked = [];
     globalThis.fetch = async (url) => {
       const page = Number(new URL(String(url)).searchParams.get('page'));
+      asked.push(page);
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => list[page - 1] || [] };
     };
     return createGitHub('t').listMergedPRs('o', 'r', 'main');
@@ -6510,7 +6523,21 @@ atest('listMergedPRs reads on past closed-but-unmerged pages, and never calls a 
     const got = await pages([unmerged, [{ number: 8, merged_at: '2026-01-01T00:00:00Z' }, { number: 9, merged_at: '2026-01-03T00:00:00Z' }]]);
     assert.deepStrictEqual(got.map((p) => p.number), [9, 8]);
     assert.deepStrictEqual(await pages([[]]), []);
-    await assert.rejects(pages([unmerged, unmerged, unmerged]), /Found only 0 merged/);
+    await assert.rejects(pages([unmerged, unmerged, unmerged]), /Could not tell which pull requests merged/);
+    // Ten old merges that somebody commented on lately, and the real last merge on page two.
+    const day = (n) => new Date(Date.UTC(2026, 0, n)).toISOString();
+    const old = Array.from({ length: 10 }, (_, i) => ({ number: 100 + i, merged_at: day(1 + i), updated_at: day(60) }));
+    const closed = Array.from({ length: 90 }, () => ({ number: 1, merged_at: null, updated_at: day(50) }));
+    const behind = await pages([[...old, ...closed], [{ number: 200, merged_at: day(49), updated_at: day(49) }]]);
+    assert.strictEqual(behind[0].number, 200);
+    assert.deepStrictEqual(asked, [1, 2]);
+    // Settled on page one, so page two is never asked for.
+    const fresh = old.map((p, i) => ({ ...p, merged_at: day(51 + i) }));
+    assert.strictEqual((await pages([[...fresh, ...closed]]))[0].number, 109);
+    assert.deepStrictEqual(asked, [1]);
+    // The same pull request on both pages counts once, so ten different ones still come back.
+    const twice = await pages([[...old, ...closed], [old[0], { number: 200, merged_at: day(49), updated_at: day(49) }]]);
+    assert.strictEqual(new Set(twice.map((p) => p.number)).size, 10);
   } finally { globalThis.fetch = real; }
 });
 
@@ -6565,6 +6592,12 @@ test('WRAPPED — one-line criteria and their fingerprint are unchanged, and re-
 });
 test('WRAPPED — a wrapped line cannot carry a hidden line break into the comment or the prompt', () => {
   assert.deepStrictEqual(extractCriteria(AC('- crit', '  a\rb\u2028c\u2029\td')), ['crit a b c d']);
+});
+test('WRAPPED — a heading typed with one stray space ends the list, a bold line set further in does not', () => {
+  assert.deepStrictEqual(extractCriteria(AC('- crit', ' **Notes**', ' - ordinary note')), ['crit']);
+  assert.deepStrictEqual(extractCriteria(AC('- crit', ' plain words', '\t**never zero**')), ['crit plain words **never zero**']);
+  assert.deepStrictEqual(extractCriteria(AC('- crit', ' \t**never zero**', '- next one')), ['crit **never zero**', 'next one']);
+  assert.deepStrictEqual(extractCriteria(AC('- must', ' **never** return **zero**', '- next one')), ['must **never** return **zero**', 'next one']);
 });
 test('WRAPPED — hostile lines are read quickly', () => {
   const started = Date.now();
