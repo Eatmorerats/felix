@@ -6508,9 +6508,12 @@ atest('run(): an unmerged PR and a non-final head are ignored', async () => {
 
 atest('listMergedPRs reads on past closed-but-unmerged pages, and never calls a cut-off list empty', async () => {
   const real = globalThis.fetch;
+  let asked = [];
   const pages = async (list) => {
+    asked = [];
     globalThis.fetch = async (url) => {
       const page = Number(new URL(String(url)).searchParams.get('page'));
+      asked.push(page);
       return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => list[page - 1] || [] };
     };
     return createGitHub('t').listMergedPRs('o', 'r', 'main');
@@ -6527,9 +6530,14 @@ atest('listMergedPRs reads on past closed-but-unmerged pages, and never calls a 
     const closed = Array.from({ length: 90 }, () => ({ number: 1, merged_at: null, updated_at: day(50) }));
     const behind = await pages([[...old, ...closed], [{ number: 200, merged_at: day(49), updated_at: day(49) }]]);
     assert.strictEqual(behind[0].number, 200);
-    // Settled on page one: page two is never asked for, so a list that would throw there is fine.
+    assert.deepStrictEqual(asked, [1, 2]);
+    // Settled on page one, so page two is never asked for.
     const fresh = old.map((p, i) => ({ ...p, merged_at: day(51 + i) }));
-    assert.strictEqual((await pages([[...fresh, ...closed], null]))[0].number, 109);
+    assert.strictEqual((await pages([[...fresh, ...closed]]))[0].number, 109);
+    assert.deepStrictEqual(asked, [1]);
+    // The same pull request on both pages counts once, so ten different ones still come back.
+    const twice = await pages([[...old, ...closed], [old[0], { number: 200, merged_at: day(49), updated_at: day(49) }]]);
+    assert.strictEqual(new Set(twice.map((p) => p.number)).size, 10);
   } finally { globalThis.fetch = real; }
 });
 
@@ -6588,6 +6596,8 @@ test('WRAPPED — a wrapped line cannot carry a hidden line break into the comme
 test('WRAPPED — a heading typed with one stray space ends the list, a bold line set further in does not', () => {
   assert.deepStrictEqual(extractCriteria(AC('- crit', ' **Notes**', ' - ordinary note')), ['crit']);
   assert.deepStrictEqual(extractCriteria(AC('- crit', ' plain words', '\t**never zero**')), ['crit plain words **never zero**']);
+  assert.deepStrictEqual(extractCriteria(AC('- crit', ' \t**never zero**', '- next one')), ['crit **never zero**', 'next one']);
+  assert.deepStrictEqual(extractCriteria(AC('- must', ' **never** return **zero**', '- next one')), ['must **never** return **zero**', 'next one']);
 });
 test('WRAPPED — hostile lines are read quickly', () => {
   const started = Date.now();
