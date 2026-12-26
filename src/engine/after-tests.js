@@ -65,6 +65,7 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
   // Felix changes files there from the host. So nothing is changed after a step that timed out, and
   // planted bugs, which make time-outs likely, are not planted under docker at all.
   const docker = rest.isolation.mode === 'docker';
+  ctx.more = Boolean(plans.planted && !plans.planted.skip && !docker);
   const timedOut = docker && earlier.some((r) => r.timedOut);
   for (const [plan, name, start, label] of [
     [plans.old, oldTests.NAME, oldTests.runOldTests, LABELS.oldTests],

@@ -24,7 +24,7 @@ const { breakFile } = require('./break-file');
 const { isLikelyGenerated } = require('./crap');
 const { resolvePlantedBugs } = require('./config');
 const {
-  MAX_ONE_FILES, isBlob, readBlobs, blobSizes, inTestTree, shown, nameSome, row, oneFile, setupSteps, runSteps,
+  MAX_ONE_FILES, isBlob, readBlobs, blobSizes, inTestTree, shown, nameSome, NOT_BACK, row, oneFile, setupSteps, runSteps,
 } = require('./rerun');
 const { logger } = require('./util/logger');
 
@@ -431,9 +431,12 @@ async function runPlantedBugs(plan, ctx) {
   let stale = false; // the built folder has a bug in it
   const stop = () => over || unsafe || !clean;
   const breakIt = (file) => (now) => breakFile(file, Buffer.from(now));
+  const later = [];
   const plant = async (bug, steps) => {
     const r = await withChange(bug.file, (now) => Buffer.from(withBug(now, bug)), steps);
     if (over) return;
+    // Missed with no build is not missed yet: other tests may check a built copy of the same file.
+    if (r && r.ok && steps === quick) { later.push(bug); return; }
     tried++;
     if (!r) { if (!unsafe) altered++; return; }
     planted++;
@@ -446,7 +449,6 @@ async function runPlantedBugs(plan, ctx) {
   // asked of every file that gets a bug. Those that need no build go first, while the built folder
   // still holds the unchanged code: after a build with a bug in it, every quick run would find that one.
   const direct = new Map();
-  const later = [];
   for (const bug of plan.bugs) {
     if (stop()) break;
     if (mayAsk && !direct.has(bug.file)) {
@@ -478,11 +480,10 @@ async function runPlantedBugs(plan, ctx) {
     else if (!last.ok) return skip(LEFTOVERS);
   }
 
-  // Not one noticed: are these tests blind, or do they never run this code at all? A file they were
-  // seen to read has answered that already.
+  // Not one noticed: are these tests blind, or do they never run this code at all?
   let neverRun = false;
   const hit = [...new Set(missed.map((b) => b.file))];
-  if (clean && planted && planted === missed.length && !hit.some((f) => direct.get(f))) {
+  if (clean && planted && planted === missed.length) {
     const left = timeLeft();
     try {
       for (const file of hit) swap.put(file, breakFile(file, swap.read(file)));
@@ -501,7 +502,7 @@ async function runPlantedBugs(plan, ctx) {
     const why = unsafe ? 'could not change the code safely'
       : altered ? 'the build step rewrote the changed files'
       : noTime;
-    return { row: row(NAME, 'skip', `did not run: ${why}`), clean };
+    return { row: row(NAME, 'skip', `did not run: ${why}${clean ? '' : `. ${NOT_BACK}`}`), clean };
   }
   const noticed = planted - missed.length;
   const untried = plan.bugs.length - tried;
@@ -510,7 +511,8 @@ async function runPlantedBugs(plan, ctx) {
     + (missed.length ? `. Missed: ${nameSome(missed.map((b) => `${shown(b.file)}:${b.line} (${b.kind})`), missed.length)}` : '')
     + (neverRun ? `. The tests do not run ${hit.length === 1 ? 'this file, or run a prebuilt copy of it' : 'these files, or run a prebuilt copy of them'}` : '')
     + unsure
-    + (plan.unread && plan.unread.length ? `. ${notExamined(plan.unread)}` : '');
+    + (plan.unread && plan.unread.length ? `. ${notExamined(plan.unread)}` : '')
+    + (clean ? '' : `. ${NOT_BACK}`);
   return {
     // summary.js chooses its words by these two, never by reading the line above.
     row: { ...row(NAME, noticed * 2 < planted ? 'fail' : 'pass', detail), missed: missed.length, ...(neverRun ? { neverRun } : {}) },

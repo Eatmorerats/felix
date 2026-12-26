@@ -18,7 +18,21 @@
 const fs = require('fs');
 const path = require('path');
 
+const RETRY_MS = 1000;
 const MAX_KEEP_BYTES = 64 * 1024 * 1024; // what we will hold in memory to put back, all files together
+
+/**
+ * Windows refuses a write for a moment while a virus scanner, or a process that is just ending, has the
+ * file open. So try again for about a second. `until` is shared by all the files of one call.
+ */
+function patiently(until, fn) {
+  for (;;) {
+    try { return fn(); } catch (e) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code) || Date.now() >= until) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
 
 /** Refused, or could not be done. The caller reports it as "did not run", never as a result. */
 class SwapError extends Error {}
@@ -111,8 +125,8 @@ function createSwap(rootDir, maxKeep = MAX_KEEP_BYTES) {
     fs.unlinkSync(abs);
   }
 
-  function create(abs, data, mode) {
-    const fd = fs.openSync(abs, 'wx', mode);
+  function create(abs, data, mode, until) {
+    const fd = patiently(until, () => fs.openSync(abs, 'wx', mode));
     try {
       fs.writeFileSync(fd, data);
       fs.fchmodSync(fd, mode); // the umask may have narrowed it
@@ -161,8 +175,9 @@ function createSwap(rootDir, maxKeep = MAX_KEEP_BYTES) {
       if (was.kind === 'none' && data === null) return;
       if (was.data) kept += was.data.length;
       undo.push({ rel, was }); // before anything changes, so a failure below is still undone
-      clear(rel, abs);
-      if (data !== null) create(abs, data, was.kind === 'file' ? was.mode : mode);
+      const until = Date.now() + RETRY_MS;
+      patiently(until, () => clear(rel, abs));
+      if (data !== null) create(abs, data, was.kind === 'file' ? was.mode : mode, until);
     });
   }
 
@@ -173,6 +188,7 @@ function createSwap(rootDir, maxKeep = MAX_KEEP_BYTES) {
    */
   function restore() {
     const failed = [];
+    const until = Date.now() + RETRY_MS;
     while (undo.length) {
       const { rel, was, folder } = undo.pop();
       if (was && was.data) kept -= was.data.length;
@@ -184,9 +200,9 @@ function createSwap(rootDir, maxKeep = MAX_KEEP_BYTES) {
         }
         const abs = locate(rel, { make: was.kind !== 'none' });
         if (!abs) continue;
-        clear(rel, abs);
-        if (was.kind === 'file') create(abs, was.data, was.mode);
-        if (was.kind === 'link') linkBack(abs, was.target);
+        patiently(until, () => clear(rel, abs));
+        if (was.kind === 'file') create(abs, was.data, was.mode, until);
+        if (was.kind === 'link') patiently(until, () => linkBack(abs, was.target));
       } catch (e) { failed.push(e.message); }
     }
     if (failed.length) throw new SwapError(`could not put back ${failed.length} file(s): ${failed.slice(0, 3).join('; ')}`);

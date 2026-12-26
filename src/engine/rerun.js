@@ -120,6 +120,9 @@ function nameSome(names, max = 5) {
   return `${names.slice(0, max).join(', ')}${more}`;
 }
 
+// Added to a row when Felix could not undo its own change to the folder.
+const NOT_BACK = 'A file could not be put back afterwards, so nothing more is run in this folder';
+
 const row = (name, status, detail, output = '') => ({ name, tier: 1, status, hard: false, detail, output });
 
 // ── Running the tests again ──────────────────────────────────────────────────────────────────
@@ -221,5 +224,5 @@ async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGo
 
 module.exports = {
   FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, blobSizes, rootFiles, testMatcher, inTestTree,
-  shown, nameSome, row, isPlain, oneFile, setupSteps, joinFailures, runSteps,
+  shown, nameSome, NOT_BACK, row, isPlain, oneFile, setupSteps, joinFailures, runSteps,
 };

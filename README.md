@@ -899,25 +899,26 @@ If the old tests fail, that is **right when the behaviour was meant to change an
 when it was not**. No program can tell those apart, so the row asks a person and never changes the
 verdict. On by default, and only on those PRs: any other PR gets no row. When they fail, the comment
 lists the first few answers that changed, such as "net pay: was 3800, now 3700", if the test runner's
-output says so. That list is what the tests printed. Felix has not checked it.
+output says so. That list is what the tests printed. Felix has not checked it. Node's own test runner does
+not say which value is the answer, so there the comment only gives the two that were compared.
 
 When the old tests fail, Felix runs the PR's own tests once more. If those fail too, the suite simply
 cannot run twice in one folder, and the row says it cannot tell instead of warning.
 
 **A pass is earned.** When the old tests succeed, Felix breaks each one on purpose and checks that the
-command now fails: one at a time up to 5 files, or in 5 groups when there are more. If nobody notices,
+command now fails: one at a time up to 5 files, or in 5 groups when there are more, which shows only that
+at least one file in each group was run, and the row says so. If nobody notices,
 the command does not run that file, or runs a copy built earlier, and the row says "no answer" instead
-of passing. So a pass costs two to six more test runs, and a fail usually two.
+of passing. So a pass costs two to six more test runs, a few more when there is a build, and a fail two.
 
 Documents and pictures (`.md`, `.txt`, `.png` and so on) are never broken. A data file (JSON, YAML, CSV,
 a snapshot) that nobody notices does not stop a pass when test code was seen to run, but the row names
 it as "not shown to be used by the tests". Test code nobody notices always means "no answer".
 
-`commands.preTest` runs again before every one of those runs. So does the build (`commands.smoke`),
-unless the tests can do without it: Felix first tries with no build, and when the commands succeed and
-then fail for every broken file, they read the test files directly and no build is needed. Tests that
-use a compiled copy get a fresh one each time. Which files are tests, and the old commands, are read
-from the base branch, and when the base has other commands Felix always builds.
+`commands.preTest` and the build (`commands.smoke`) run again before the old tests, so tests that use a
+compiled copy get a fresh one. Only the breaking is tried without the build first. If the commands
+succeed that way and then notice every broken file, that will do. If not, Felix builds for each break.
+Which files are tests, and the old commands, are read from the base branch.
 
 What it does not do:
 
@@ -928,7 +929,13 @@ What it does not do:
 - It does not put back test-runner settings: `vitest.config.*`, `jest.config.*`, `.mocharc.*`,
   `pytest.ini`, `tox.ini`, an added `conftest.py`, or the pytest and tox parts of `pyproject.toml` and
   `setup.cfg`. Settings can leave single tests out, so when a PR edits them, or any `conftest.py`, the row
-  is never a pass.
+  is never a pass. The same goes for `vite.config.*` when a line that mentions tests changed.
+- A linter, format check or type check inside the test command notices a broken file as well as a test
+  does. The old tests still really succeeded, but "was run" may then mean only that it was linted.
+- It sees that a file was run, not every test in it. A test left out by name, in a file that still
+  loads, is not noticed.
+- It cannot stop code written to fool it. The PR's code could recognise a file Felix broke and fail only
+  then.
 - It follows `npm run` from script to script (pnpm and yarn too), but it cannot see tests switched off
   inside a program that a script calls.
 - When a PR changes only the commands and no test file, there is no old test to break, so that pass
@@ -965,8 +972,11 @@ What it does not do:
 - The tests may run a compiled copy only if `commands.preTest`, `commands.smoke` or `commands.test`
   makes it. Felix asks once for each changed file, by breaking it and not building. If the tests notice,
   they read that file directly and bugs in it need no build. If not, it builds again for every bug, so
-  a slow build leaves time for fewer. A copy made by anything else, such as the install step, never gets
+  a slow build leaves time for fewer. A bug that is missed without a build is tried again with one
+  before it counts as missed. A copy made by anything else, such as the install step, never gets
   the bug, and the row says so.
+- If the test command also runs a linter or a type check, a bug that only the linter notices counts as
+  noticed.
 - In a very large PR it looks at only some of the changed files, and names ones it did not examine.
 - It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
   Felix changes files.
