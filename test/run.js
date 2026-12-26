@@ -6118,7 +6118,7 @@ test('WRAPPED — the judge is shown the whole criterion', () => {
   assert.match(buildPrompt({ prTitle: 't', criteria: spec.criteria, diff: '', tier1: [] }), /The total is never below zero/);
 });
 test('WRAPPED — these end a criterion', () => {
-  for (const end of ['', '### Notes', '- another item', '> a quote', '| a | table |', '```js', '~~~', '<!-- hidden -->', '---', '* * *']) {
+  for (const end of ['', '### Notes', '- another item', '> a quote', '| a | table |', '```js', '~~~', '<!-- hidden -->', '---', '* * *', '_ _ _', '-', '+', '2.', '3)', '##']) {
     const got = extractCriteria(AC('- the criterion', end && `  ${end}`, '  later words'));
     assert.deepStrictEqual(got, ['the criterion', ...(end === '- another item' ? ['another item later words'] : [])], JSON.stringify(end));
   }
@@ -6127,6 +6127,7 @@ test('WRAPPED — these end a criterion', () => {
 test('WRAPPED — length is judged on the whole item, and other sections stay out', () => {
   assert.deepStrictEqual(extractCriteria(AC('- All', '  tests pass', '- abc')), ['All tests pass']);
   assert.deepStrictEqual(extractCriteria(AC('- must go', '  **never below zero**', '- next one')), ['must go **never below zero**', 'next one']);
+  assert.deepStrictEqual(extractCriteria(AC('- render', '  *-*', '  literally')), ['render *-* literally']);
   assert.deepStrictEqual(extractCriteria('## Notes\n- a note\n  more note\n## Acceptance criteria\n- real one'), ['real one']);
 });
 test('WRAPPED — one-line criteria and their fingerprint are unchanged, and re-wrapping changes nothing', () => {

@@ -45,9 +45,10 @@ function linkedIssueNumbers(prBody = '') {
 }
 
 // What ends a list item that has run onto another line: a blank line, a quote, a table row, a code
-// fence, an HTML comment or a horizontal rule. Headings and new items are handled before this.
-const RULE = /^(?:[-*_]\s*){3,}$/;
-const ITEM_END = /^$|^(?:>|\||```|~~~|<!--)/;
+// fence, an HTML comment, a horizontal rule, or a heading or item with no text. Headings and items
+// that have text are handled before this.
+const RULE = /^([-*_])\s*(?:\1\s*){2,}$/;
+const ITEM_END = /^$|^(?:>|\||```|~~~|<!--)|^(?:[-*+]|\d+[.)]|#{1,6})$/;
 
 /**
  * Extract the criteria from a markdown blob.
