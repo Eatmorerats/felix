@@ -20,6 +20,7 @@ const { wrapCommand, resolveIsolation } = require('./isolation');
 const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
 const { runDepsCheck } = require('./deps');
+const { planReruns, runReruns } = require('./after-tests');
 const { logger } = require('./util/logger');
 
 // Vendor-specific, high-signal secret shapes. A match here has a distinctive prefix
@@ -309,7 +310,7 @@ async function externalScanBoth(check, head, { repoRoot, files }) {
   };
 }
 
-async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
+async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false, oldSha, fastMs }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
   const isolation = resolveIsolation(config);
@@ -338,6 +339,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   if (isolation.mode === 'docker') {
     logger.info(`isolation: docker (${isolation.image}, net-deny except install)`);
   }
+
+  // Read from git now, while nothing from the PR has run; used at the very end.
+  const reruns = planReruns({ root: scanRoot, oldSha, headSha, config, files });
 
   // ── Secrets FIRST, before a single line of PR code runs. ───────────────────────────────
   // Nothing from the PR has executed yet. In CI the worktree is the head MERGED with the base,
@@ -421,7 +425,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
     expect: smokeExpect,
   }));
 
+  const testStarted = Date.now();
   const testResult = await runCheck({ name: 'test', hard: true, cmd: c.test, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' });
+  const testMs = Date.now() - testStarted;
   results.push(testResult);
 
   // CRAP (opt-in, soft): flag changed functions that are complex AND under-tested.
@@ -472,6 +478,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   // Targeted re-run of changed test files (soft, fast signal).
+  const targeted = new Map(); // where the file is now -> how its own re-run went
   if (targets.length && c.testOne && c.testOne.trim()) {
     for (const { file, at } of targets) {
       if (!at) {
@@ -481,11 +488,22 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
         });
         continue;
       }
-      results.push(await runCheck({
+      const started = Date.now();
+      const one = await runCheck({
         name: `testOne: ${file}`, hard: false,
         cmd: subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
-      }));
+      });
+      targeted.set(at, { status: one.status, ms: Date.now() - started });
+      results.push(one);
     }
+  }
+
+  // The old tests, and planted bugs (both soft). LAST, because they change files and put them back.
+  // Neither says anything when the tests failed: that is already reported.
+  if (testResult.status === 'pass') {
+    results.push(...await runReruns(reruns, {
+      root: scanRoot, cwd, env, isolation, config, files: filesAll || files, testMs, targeted, fastMs,
+    }));
   }
 
   // (Secrets ran FIRST — see the top of this function for why.)

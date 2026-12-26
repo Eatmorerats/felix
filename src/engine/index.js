@@ -380,7 +380,7 @@ async function run(opts) {
     const t1 = await runTier1({
       cwd, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config, files: triage.behavioral,
       repoPath, baseSha: pr.base.sha, headSha, filesAll: files,
-      secretsAtHead: true,
+      secretsAtHead: true, oldSha: sandbox.testedBaseSha,
     });
     tier1 = t1.results;
     installFailed = t1.installFailed;

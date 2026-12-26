@@ -1,7 +1,7 @@
 {
   "$comment": "Per-repo Felix config. Place as felix.config.json at the TARGET repo root. This example is for a Node/TS repo. Felix is repo-agnostic: the commands below teach it how to install/test/boot THIS repo. {file} is substituted with a test file path relative to the repo root.",
 
-  "$trust": "THIS FILE IS SPLIT AT A TRUST BOUNDARY. Whoever opens a pull request writes it, so a PR cannot change the policy it is judged by. POLICY — skipGlobs, workdir, gating, isolation, secrets, timeouts, smoke, crap, deps, drive, judge — is read from felix.config.json at the BASE ref, and a PR's own copy of those fields is ignored entirely (if base omits a block, the built-in default applies; head is never consulted). MECHANICS — language, commands, test — is read from the PR head, so a PR that adds a runner or renames a script is verified with ITS commands. Edit policy the way you edit anything protected: open a PR, get it reviewed, merge it; it applies to PRs opened after it lands.",
+  "$trust": "THIS FILE IS SPLIT AT A TRUST BOUNDARY. Whoever opens a pull request writes it, so a PR cannot change the policy it is judged by. POLICY — skipGlobs, workdir, gating, isolation, secrets, timeouts, smoke, crap, deps, oldTests, plantedBugs, drive, judge — is read from felix.config.json at the BASE ref, and a PR's own copy of those fields is ignored entirely (if base omits a block, the built-in default applies; head is never consulted). MECHANICS — language, commands, test — is read from the PR head, so a PR that adds a runner or renames a script is verified with ITS commands. Edit policy the way you edit anything protected: open a PR, get it reviewed, merge it; it applies to PRs opened after it lands.",
 
   "language": "node",
   "workdir": ".",
@@ -113,6 +113,18 @@
     "$comment": "CRAP (Change Risk Anti-Patterns) — a SOFT, advisory Tier 1 signal that flags CHANGED functions which are both complex and under-tested: CRAP = complexity^2 * (1 - coverage)^3 + complexity. Node/JS only (v1). Enabling it runs your test suite a SECOND time under c8 coverage, so it is OFF by default. threshold is the score above which a function is flagged (crap4j convention is 30; Uncle Bob drives to <6). It NEVER gates the verdict — a data problem (missing coverage, parse failure) always downgrades to a labeled skip, never a false flag.",
     "enabled": false,
     "threshold": 30
+  },
+
+  "oldTests": {
+    "$comment": "ON by default, SOFT. When a PR edits, deletes or renames existing test files (or their helpers, fixtures and snapshots), or changes the command that runs the tests, Felix also runs the tests as they were on the base branch against the new code. If they fail, an 'old tests' row says so. That is right when the behaviour was meant to change and a warning sign when it was not, so it asks a person and never changes the verdict. Costs one more test run, only on those PRs. No row at all otherwise.",
+    "enabled": true
+  },
+
+  "plantedBugs": {
+    "$comment": "OFF by default, SOFT. Felix makes small deliberate mistakes in the JS, TS and Python lines the PR added, one at a time, runs the tests for each and puts the line back. The 'planted bugs' row says how many the tests noticed, and fails (advisory) below half. maxBugs is 1 to 30. budgetMs is the most time it may take. A test that expects the wrong answer still notices planted bugs, so this cannot catch one.",
+    "enabled": false,
+    "maxBugs": 8,
+    "budgetMs": 120000
   },
 
   "timeouts": {

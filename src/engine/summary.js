@@ -56,6 +56,8 @@ const NAMED = new Map([
   ['lint', { subject: 'the lint check', pass: 'the lint check passed', fail: 'the lint check reported problems' }],
   ['typecheck', { subject: 'the type check', pass: 'the type check passed', fail: 'the type check reported problems' }],
   ['crap', { subject: 'the complexity check', pass: 'the complexity check passed', fail: 'the complexity check flagged functions' }],
+  ['old tests', { subject: 'the old versions of the tests this change edited', pass: 'the old versions of the tests this change edited still pass', fail: 'the old versions of the tests this change edited fail with the new code, so confirm the behaviour was meant to change' }],
+  ['planted bugs', { subject: 'the planted-bugs check', pass: 'the tests noticed most of the bugs Felix planted in the changed lines', fail: 'the tests missed most of the bugs Felix planted in the changed lines, so they could miss a real one' }],
   ['deps', { subject: 'the dependency-direction check', pass: 'the dependency-direction check passed', fail: 'the dependency-direction check flagged new problems' }],
 ]);
 

@@ -6,7 +6,8 @@
  * truncated to keep memory + downstream token budgets sane.
  */
 
-const { spawn } = require('child_process');
+const path = require('path');
+const { spawn, execFile } = require('child_process');
 
 const MAX_CAPTURE = 200 * 1024; // 200 KB per stream, then truncate
 
@@ -50,7 +51,10 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
         if (process.platform !== 'win32' && child.pid) {
           process.kill(-child.pid, 'SIGKILL');
         } else {
-          child.kill('SIGKILL');
+          // Windows has no process groups. Killing only the shell leaves the program it started
+          // running and holding our pipes, so 'close' never comes and Felix waits for ever.
+          const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+          execFile(taskkill, ['/pid', String(child.pid), '/T', '/F'], () => child.kill('SIGKILL'));
         }
       } catch (_) {
         /* already gone */

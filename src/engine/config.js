@@ -58,6 +58,30 @@ const DEFAULT_DEPS = {
   timeoutMs: 120000,
 };
 
+// Old-tests check (old-tests.js): when a PR edits existing tests, also run them as they were. ON by
+// default, soft, and silent unless a PR touches existing tests or the way tests are run.
+const DEFAULT_OLD_TESTS = { enabled: true };
+
+// Planted-bugs check (planted-bugs.js): make small mistakes in the changed lines and see whether the
+// tests notice. OFF by default, because it runs the tests again for each one. Soft.
+const DEFAULT_PLANTED_BUGS = { enabled: false, maxBugs: 8, budgetMs: 120000 };
+const MAX_PLANTED = 30;
+
+function resolveOldTests(raw) {
+  return { enabled: !raw || raw.enabled !== false };
+}
+
+/** A number that is not a positive whole one takes the default, out loud. */
+function resolvePlantedBugs(raw) {
+  const b = { ...DEFAULT_PLANTED_BUGS, ...(raw || {}) };
+  const whole = (key) => {
+    if (Number.isSafeInteger(b[key]) && b[key] > 0) return b[key];
+    logger.warn(`plantedBugs.${key} must be a positive whole number, not ${JSON.stringify(b[key])}: using ${DEFAULT_PLANTED_BUGS[key]}`);
+    return DEFAULT_PLANTED_BUGS[key];
+  };
+  return { enabled: b.enabled === true, maxBugs: Math.min(whole('maxBugs'), MAX_PLANTED), budgetMs: whole('budgetMs') };
+}
+
 function exists(p) {
   try { return fs.existsSync(p); } catch { return false; }
 }
@@ -292,6 +316,8 @@ function merge(detected, user) {
   out.secrets = { ...DEFAULT_SECRETS, ...((detected || {}).secrets || {}), ...((user || {}).secrets || {}) };
   out.crap = { ...DEFAULT_CRAP, ...((detected || {}).crap || {}), ...((user || {}).crap || {}) };
   out.deps = { ...DEFAULT_DEPS, ...((detected || {}).deps || {}), ...((user || {}).deps || {}) };
+  out.oldTests = resolveOldTests((user || {}).oldTests);
+  out.plantedBugs = resolvePlantedBugs((user || {}).plantedBugs);
   out.timeouts = { ...DEFAULT_TIMEOUTS, ...((detected || {}).timeouts || {}), ...((user || {}).timeouts || {}) };
   out.isolation = { ...((detected || {}).isolation || {}), ...((user || {}).isolation || {}) };
   // Only materialize `drive` when one side actually has it, so non-web repos stay clean. The
@@ -334,7 +360,7 @@ function merge(detected, user) {
  */
 const POLICY_KEYS = [
   'skipGlobs', 'workdir', 'gating', 'isolation', 'secrets',
-  'timeouts', 'smoke', 'crap', 'deps', 'drive', 'judge',
+  'timeouts', 'smoke', 'crap', 'deps', 'oldTests', 'plantedBugs', 'drive', 'judge',
 ];
 const MECHANICS_KEYS = ['language', 'commands', 'test'];
 
@@ -369,6 +395,8 @@ function resolvePolicy(baseConfig) {
     smoke: { ...(b.smoke || {}) },
     crap: { ...DEFAULT_CRAP, ...(b.crap || {}) },
     deps: { ...DEFAULT_DEPS, ...(b.deps || {}) },
+    oldTests: resolveOldTests(b.oldTests),
+    plantedBugs: resolvePlantedBugs(b.plantedBugs),
     judge: { ...(b.judge || {}) },
   };
 
@@ -534,6 +562,7 @@ async function loadConfig({ repoPath, fetchBaseConfig }) {
 
 module.exports = {
   loadConfig, detect, merge, validate, resolvePolicy, resolveWorkdir, parseConfigJSON,
+  resolveOldTests, resolvePlantedBugs,
   POLICY_KEYS, MECHANICS_KEYS, CONFIG_FILENAME,
   DEFAULT_SKIP_GLOBS, DEFAULT_TIMEOUTS, DEFAULT_SECRETS, DEFAULT_CRAP, DEFAULT_DEPS,
 };

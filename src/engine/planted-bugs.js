@@ -1,0 +1,343 @@
+/**
+ * planted-bugs.js — would the tests notice if the changed lines were wrong?
+ *
+ * WHY. Passing tests prove nothing about a line they never check. So Felix makes a small mistake on
+ * purpose in a line the pull request added, runs the tests, and puts the line back, a few times
+ * over. If the tests stay green with the mistake in, they would have stayed green for a real one.
+ *
+ * Off by default, because it runs the tests again for every mistake, and soft, because a mistake
+ * can be harmless by luck. The same head commit always gets the same mistakes.
+ *
+ * WHAT IT CANNOT FIND: a test that expects the WRONG answer. It notices every planted mistake, since
+ * each one moves the answer away from the wrong one it was written to match. Only an answer worked
+ * out by somebody else, or the tests from before the change, can catch that.
+ *
+ * There is no parser here. Text inside strings, comments and regular expressions is blanked out
+ * first, and only operators with a space on each side are touched, which leaves TypeScript generics
+ * and most JSX alone. A mistake that will not even load counts as noticed, so when in doubt a line
+ * is left out.
+ */
+
+const { createHash } = require('crypto');
+const { createSwap, SwapError } = require('./swap');
+const { isLikelyGenerated } = require('./crap');
+const { resolvePlantedBugs } = require('./config');
+const {
+  isBlob, readBlobs, testMatcher, inTestTree, shown, nameSome, row, oneByOne, runSteps,
+} = require('./rerun');
+const { logger } = require('./util/logger');
+
+const NAME = 'planted bugs';
+const SOURCE = /\.([cm]?js|jsx|tsx?|py)$/i;
+const NOT_SOURCE = /(\.config\.[^/]+|\.d\.ts|\.min\.js)$|(^|\/)(node_modules|vendor|dist)\//i;
+
+// ── Blanking out what is not code ────────────────────────────────────────────────────────────
+const BLANK = '\u0001'; // the same length as what it hides, and nothing below matches it. A comment
+// becomes spaces instead, because to the code around it a comment is a space.
+
+/** A `/` here starts a regular expression rather than a division. */
+function regexCanStart(before) {
+  const t = before.trimEnd();
+  if (!t) return true;
+  if (/(^|[^\w$.])(return|typeof|case|in|of|do|else|void|delete|throw|new|await|yield)$/.test(t)) return true;
+  return !/[\w$)\]\u0001]$/.test(t);
+}
+
+/** The text with every string, comment and regular expression replaced by blanks, line breaks kept. */
+function maskCode(text, python) {
+  const out = text.split('');
+  const hide = (from, to, fill = BLANK) => {
+    for (let k = from; k < to && k < out.length; k++) if (out[k] !== '\n' && out[k] !== '\r') out[k] = fill;
+  };
+  const lineEnd = (from) => { const e = text.indexOf('\n', from); return e < 0 ? text.length : e; };
+  /** Just past the quote that closes a string opened at `from`. One left open ends with its line. */
+  const closing = (from, quote) => {
+    const many = quote.length > 1;
+    for (let k = from + quote.length; k < text.length; k++) {
+      if (text[k] === '\\') { k += text[k + 1] === '\r' ? 2 : 1; continue; }
+      if (text[k] === '\n' && !many) return k;
+      if (text.startsWith(quote, k)) return k + quote.length;
+    }
+    return text.length;
+  };
+
+  let i = 0;
+  const templates = []; // brace depth inside each open ${ }
+  /** From inside a template literal to its end, or to the next ${, whose contents are code. */
+  const template = (from) => {
+    let k = from;
+    for (; k < text.length; k++) {
+      if (text[k] === '\\') { k++; continue; }
+      if (text[k] === '`') { k++; break; }
+      if (text.startsWith('${', k)) { templates.push(0); k += 2; break; }
+    }
+    hide(from, k);
+    return k;
+  };
+
+  while (i < text.length) {
+    const c = text[i];
+    let end = 0;
+    let blank;
+    if (python) {
+      if (c === '#') { end = lineEnd(i); blank = ' '; }
+      else if (c === '"' || c === "'") end = closing(i, text.startsWith(c.repeat(3), i) ? c.repeat(3) : c);
+    } else if (text.startsWith('//', i)) { end = lineEnd(i); blank = ' '; }
+    else if (text.startsWith('/*', i)) { const e = text.indexOf('*/', i + 2); end = e < 0 ? text.length : e + 2; blank = ' '; }
+    else if (c === '"' || c === "'") end = closing(i, c);
+    else if (c === '`') { hide(i, i + 1); i = template(i + 1); continue; }
+    else if (c === '{' && templates.length) templates[templates.length - 1]++;
+    else if (c === '}' && templates.length && templates[templates.length - 1]-- === 0) {
+      templates.pop(); hide(i, i + 1); i = template(i + 1); continue;
+    } else if (c === '/') {
+      const line = text.slice(i, lineEnd(i));
+      const m = line.match(/^\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/[a-z]*/);
+      if (m && regexCanStart(out.slice(Math.max(0, i - 200), i).join(''))) end = i + m[0].length;
+    }
+    if (end) { hide(i, end, blank); i = end; } else i++;
+  }
+  return out.join('');
+}
+
+// ── The mistakes ─────────────────────────────────────────────────────────────────────────────
+const swapFor = (map) => (m) => map[m.trim()] && m.replace(m.trim(), map[m.trim()]);
+
+/** One more, or a tenth more for a decimal. Null when that is not a plain number. */
+function nudge(m) {
+  const v = Number(m);
+  if (!Number.isSafeInteger(Math.trunc(v))) return null;
+  if (!m.includes('.')) return String(v + 1);
+  const next = Number((v * 1.1).toFixed(6));
+  return String(next === v ? v + 1 : next);
+}
+
+const SHARED = [
+  { kind: 'plus and minus swapped', re: / [+-] /g, to: swapFor({ '+': '-', '-': '+' }) },
+  { kind: 'times and divide swapped', re: / [*/] /g, to: swapFor({ '*': '/', '/': '*' }) },
+  { kind: 'boundary off by one', re: / (<=|>=|<|>) /g, to: swapFor({ '<=': '<', '>=': '>', '<': '<=', '>': '>=' }) },
+  { kind: 'comparison backwards', re: / (<=|>=|<|>) /g, to: swapFor({ '<=': '>=', '>=': '<=', '<': '>', '>': '<' }) },
+  { kind: 'equal and not equal swapped', re: / [=!]==? /g, to: swapFor({ '===': '!==', '!==': '===', '==': '!=', '!=': '==' }) },
+  // Not part of a name, a longer number, or an array position like [0].
+  { kind: 'a number changed', re: /(?<![\w$.\u0001])(?<!\[(?=\d+\]))\d+(\.\d+)?(?![\w$.\u0001])/g, to: nudge },
+];
+const JS = [
+  ...SHARED,
+  { kind: 'and and or swapped', re: / (&&|\|\|) /g, to: swapFor({ '&&': '||', '||': '&&' }) },
+  { kind: 'min and max swapped', re: /\bMath\.(min|max)\b/g, to: swapFor({ 'Math.min': 'Math.max', 'Math.max': 'Math.min' }) },
+  { kind: 'rounds the wrong way', re: /\bMath\.(floor|ceil|round)\b/g, to: swapFor({ 'Math.floor': 'Math.ceil', 'Math.ceil': 'Math.floor', 'Math.round': 'Math.floor' }) },
+  { kind: 'true and false swapped', re: /(?<![\w$.])(true|false)(?![\w$:])/g, to: swapFor({ true: 'false', false: 'true' }) },
+];
+const PYTHON = [
+  ...SHARED,
+  { kind: 'and and or swapped', re: / (and|or) /g, to: swapFor({ and: 'or', or: 'and' }) },
+  { kind: 'min and max swapped', re: /(?<![\w.])(min|max)(?=\()/g, to: swapFor({ min: 'max', max: 'min' }) },
+  { kind: 'true and false swapped', re: /(?<![\w.])(True|False)(?!\w)/g, to: swapFor({ True: 'False', False: 'True' }) },
+];
+
+// Lines that bring in other files. A mistake there breaks loading, which proves nothing.
+const IMPORTS = /^\s*(import\b|from\s+\S+\s+import\b|export\s+(\*|type\b|\{[^}]*\}\s*from\b))|\brequire\s*\(/;
+// TypeScript that is gone by the time the code runs, so no test could notice.
+const TYPES_ONLY = /^\s*((export\s+)?(declare\s+)?(type|interface)\b|declare\b|[|&]\s)/;
+// A line of a page's own words or tags, as far as one line can tell.
+const MARKUP = /^\s*<|<\/|\/>/;
+
+/** Every mistake that could be made on one line, given the line and its blanked-out copy. */
+function mistakesOn(code, file) {
+  if (code.length > 400 || IMPORTS.test(code)) return [];
+  if (/\.tsx?$/i.test(file) && TYPES_ONLY.test(code)) return [];
+  if (/\.[jt]sx$/i.test(file) && (MARKUP.test(code) || !/[=;(){}]|\breturn\b/.test(code))) return [];
+  const found = [];
+  for (const { kind, re, to } of /\.py$/i.test(file) ? PYTHON : JS) {
+    for (const m of code.matchAll(re)) {
+      const text = to(m[0]);
+      if (text) found.push({ kind, at: m.index, length: m[0].length, text });
+    }
+  }
+  return found;
+}
+
+// ── Which lines, and which mistakes ──────────────────────────────────────────────────────────
+/**
+ * The lines a patch adds: [{ n, text }]. crap.js has a parser for the numbers alone; the text is
+ * needed too, and counting by the hunk's own totals keeps an added `++i` from reading as a header.
+ */
+function addedLines(patch) {
+  const added = [];
+  let n = 0;
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (const line of String(patch || '').split('\n')) {
+    if (oldLeft <= 0 && newLeft <= 0) {
+      const h = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+      if (h) { n = Number(h[2]); oldLeft = Number(h[1] ?? 1); newLeft = Number(h[3] ?? 1); }
+    } else if (line[0] === '+') { added.push({ n, text: line.slice(1).replace(/\r$/, '') }); n++; newLeft--; }
+    else if (line[0] === '-') oldLeft--;
+    else if (line[0] !== '\\') { n++; oldLeft--; newLeft--; }
+  }
+  return added;
+}
+
+/** Where a file's added lines are in the tree under test, which a newer base may have shifted. */
+function placeLines(added, lines) {
+  const where = new Map();
+  lines.forEach((text, i) => where.set(text, where.has(text) ? null : i + 1)); // null: more than one
+  return [...new Set(added.map(({ n, text }) => (lines[n - 1] === text ? n : where.get(text))).filter(Boolean))]
+    .sort((a, b) => a - b);
+}
+
+/** Dice that always roll the same for the same commit. */
+function dice(seed) {
+  let n = 0;
+  const next = () => createHash('sha256').update(`${seed}:${n++}`).digest().readUInt32BE(0) / 2 ** 32;
+  return (list) => { // a shuffled copy
+    const a = [...list];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(next() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
+}
+
+/** One per file, round and round, each on a fresh line while there are any, kinds used least first. */
+function choose(sites, max, seed) {
+  const shuffle = dice(seed);
+  const files = shuffle([...new Set(sites.map((s) => s.file))])
+    .map((file) => ({ mine: shuffle(sites.filter((s) => s.file === file)), used: new Map() }));
+  const kinds = new Map();
+  const picked = [];
+  while (picked.length < max && files.some((f) => f.mine.length)) {
+    for (const f of files) {
+      if (!f.mine.length || picked.length >= max) continue;
+      const score = (s) => (f.used.get(s.line) || 0) * 1000 + (kinds.get(s.kind) || 0);
+      const best = f.mine.reduce((a, b) => (score(b) < score(a) ? b : a));
+      f.mine.splice(f.mine.indexOf(best), 1);
+      f.used.set(best.line, (f.used.get(best.line) || 0) + 1);
+      kinds.set(best.kind, (kinds.get(best.kind) || 0) + 1);
+      picked.push(best);
+    }
+  }
+  return picked;
+}
+
+/**
+ * Decide, before any of the pull request's code runs, what would be planted. Null when the check is
+ * off or there is nowhere to plant. Throws when git cannot be read.
+ */
+function planPlantedBugs({ root, headSha, changes, files, config }) {
+  const opts = resolvePlantedBugs(config.plantedBugs);
+  if (!opts.enabled) return null;
+  const isTest = testMatcher((config.test && config.test.filePattern) || '**/*.{test,spec}.*');
+  const wanted = files.filter((f) => f.patch && SOURCE.test(f.filename) && !NOT_SOURCE.test(f.filename)
+    && !inTestTree(f.filename, isTest) && changes.has(f.filename) && isBlob(changes.get(f.filename).newMode));
+  const blobs = readBlobs(root, wanted.map((f) => changes.get(f.filename).newSha));
+  const sites = [];
+  const texts = new Map();
+  for (const f of wanted) {
+    const data = blobs.get(changes.get(f.filename).newSha);
+    const text = data.toString('utf8');
+    // Text that does not survive the round trip would be damaged by writing it back.
+    if (data.length > 2 ** 20 || isLikelyGenerated(text) || !Buffer.from(text).equals(data)) continue;
+    const lines = text.split(/\r?\n/);
+    const code = maskCode(text, /\.py$/i.test(f.filename)).split(/\r?\n/);
+    for (const line of placeLines(addedLines(f.patch), lines)) {
+      for (const m of mistakesOn(code[line - 1], f.filename)) sites.push({ file: f.filename, line, ...m });
+    }
+    texts.set(f.filename, text);
+  }
+  const bugs = choose(sites, opts.maxBugs, headSha);
+  if (!bugs.length) return null;
+  // Slow suites run only the test files this change touches, so remember which those are.
+  const tests = [...changes].filter(([file, c]) => c.newSha && isTest(file)).map(([file]) => file);
+  return { bugs, texts, tests, budgetMs: opts.budgetMs };
+}
+
+/** The file's text with one mistake in it. */
+function withBug(text, { line, at, length, text: wrong }) {
+  let start = 0;
+  for (let n = 1; n < line; n++) start = text.indexOf('\n', start) + 1;
+  return text.slice(0, start + at) + wrong + text.slice(start + at + length);
+}
+
+const plain = (text) => text.replace(/\r\n/g, '\n');
+
+/**
+ * Plant each mistake in turn, run the tests, and put the line back.
+ * @returns {Promise<{row:object, clean:boolean}>} `clean` is false when a file could not be put back
+ */
+async function runPlantedBugs(plan, ctx) {
+  const { fast, timeouts, targeted, test, testOne, testMs } = ctx;
+  const started = Date.now();
+  const skip = (why) => ({ row: row(NAME, 'skip', `did not run: ${why}`), clean: true });
+
+  let steps = [{ cmd: test, timeoutMs: timeouts.testMs || 600000 }];
+  let usual = testMs; // what one round of tests takes when nothing is wrong
+  let scope = '';
+  if (!fast) {
+    const passing = (testOne || '').trim() ? plan.tests.filter((f) => targeted.has(f) && targeted.get(f).status === 'pass') : [];
+    const { files, notes } = oneByOne(passing);
+    if (!files.length) {
+      return skip(plan.tests.length
+        ? ['the suite is too slow to run again and no test file this change edits passes on its own', ...notes].join('; ')
+        : 'the suite is too slow to run again and this change edits no test file');
+    }
+    steps = files.map((f) => ({ cmd: testOne.split('{file}').join(f), timeoutMs: timeouts.testOneMs || 180000 }));
+    usual = files.reduce((sum, f) => sum + targeted.get(f).ms, 0);
+    scope = `, running only the ${files.length} test file${files.length === 1 ? '' : 's'} it edits`;
+  }
+
+  const patience = Math.max(10000, usual * 5); // a mistake that loops for ever must not eat the budget
+  const missed = [];
+  let planted = 0;
+  let altered = 0;
+  let tried = 0;
+  let clean = true;
+  let unsafe = false;
+  const swap = createSwap(ctx.root);
+  logger.step('T1', `${NAME}: up to ${plan.bugs.length} in the changed lines`);
+  for (const bug of plan.bugs) {
+    const left = plan.budgetMs - (Date.now() - started);
+    if (left < usual || left <= 0) break;
+    tried++;
+    try {
+      const data = swap.read(bug.file);
+      const text = plan.texts.get(bug.file);
+      const now = data && data.toString('utf8');
+      // A build step may have rewritten it. What the tests saw is then not what git has.
+      if (!now || plain(now) !== plain(text)) { altered++; continue; }
+      swap.put(bug.file, Buffer.from(withBug(now, bug)));
+      const r = await runSteps(steps, { ...ctx, limitMs: Math.min(left, patience) });
+      // Out of budget is not the same as noticed. Only a real wait counts as a hang.
+      if (r.timedOut && left < patience) { tried--; break; }
+      planted++;
+      if (r.ok) missed.push(bug);
+    } catch (e) {
+      logger.warn(`${NAME}: ${e.message}`);
+      if (!(e instanceof SwapError)) throw e;
+      unsafe = true;
+    } finally {
+      try { swap.restore(); } catch (e) {
+        clean = false;
+        logger.warn(`${NAME}: ${e.message}`);
+      }
+    }
+    if (unsafe || !clean) break;
+  }
+
+  if (!planted) {
+    const why = unsafe ? 'could not change the code safely'
+      : altered ? 'the build step rewrote the changed files'
+      : 'the time allowed ran out before the first one';
+    return { row: row(NAME, 'skip', `did not run: ${why}`), clean };
+  }
+  const noticed = planted - missed.length;
+  const untried = plan.bugs.length - tried;
+  const detail = `the tests noticed ${noticed} of ${planted} bug${planted === 1 ? '' : 's'} Felix planted in the changed lines${scope}`
+    + (untried > 0 ? ` (time ran out for ${untried} more)` : '')
+    + (missed.length ? `. Missed: ${nameSome(missed.map((b) => `${shown(b.file)}:${b.line} (${b.kind})`))}` : '');
+  return { row: row(NAME, noticed * 2 < planted ? 'fail' : 'pass', detail), clean };
+}
+
+module.exports = {
+  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, addedLines, placeLines, choose, withBug, NAME,
+};

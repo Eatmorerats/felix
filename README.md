@@ -80,6 +80,8 @@ output and the judge's own words only appear further down, in the detail section
    assert like a user — see [Driving the app](#driving-the-app-opt-in) and
    [Interaction flows](#interaction-flows-opt-in). Opt-in **CRAP** flags changed functions
    that are complex *and* under-tested — see [CRAP](#crap--complex-and-under-tested-changed-functions-opt-in).
+   Last of all, when a PR edits existing tests Felix also runs [the old ones](#old-tests-did-the-change-only-pass-because-the-tests-changed),
+   and it can [plant small bugs](#planted-bugs-would-the-tests-notice-opt-in) to see if the tests notice.
 7. **Tier 3 judge** — a **cross-family** LLM (OpenAI **or** Google Gemini — pick
    the vendor with `FELIX_JUDGE_FAMILY`) rules each criterion met/unmet. Felix
    **refuses to run with an Anthropic judge** so the code generator never grades
@@ -113,6 +115,8 @@ other people's PRs, so it holds itself to it):
 | `sandbox.js` | Check out the PR head into a disposable, secret-free `git worktree` |
 | `isolation.js` | Stronger sandbox isolation for untrusted PR commands (later phase) |
 | `tier1.js` | The deterministic, non-LLM checks against the running code (install / build / test / secrets) |
+| `old-tests.js` / `planted-bugs.js` | Run the tests again with the old test files, or with a small bug planted (`after-tests.js` joins them up, `rerun.js` is what they share) |
+| `swap.js` | Change a sandbox file for a moment and put it back, never writing through a link |
 | `drive.js` | Boot and **drive** the running app — HTTP-probe routes + a headless page-load render |
 | `flows.js` | Drive the app like a **user** — named click-and-assert interaction flows |
 | `gating.js` | Turn advisory results into an authoritative gate (later phase) |
@@ -359,7 +363,7 @@ request cannot change the policy it is judged by.**
 
 | | Fields | Read from |
 |---|---|---|
-| **Policy** | `skipGlobs` · `workdir` · `gating` · `isolation` · `secrets` · `timeouts` · `smoke` · `crap` · `deps` · `drive` · `judge` | the **base ref** — the PR's own copy is ignored |
+| **Policy** | `skipGlobs` · `workdir` · `gating` · `isolation` · `secrets` · `timeouts` · `smoke` · `crap` · `deps` · `oldTests` · `plantedBugs` · `drive` · `judge` | the **base ref** — the PR's own copy is ignored |
 | **Mechanics** | `language` · `commands` · `test` | the **PR head** |
 
 Policy is read from `felix.config.json` at `pull_request.base.sha`. Change it the way you
@@ -852,6 +856,56 @@ downgrade to a labeled `skip` with a reason — never a false `cov=0` alarm. v1 
 
 ```json
 "crap": { "enabled": true, "threshold": 30 }
+```
+
+### Old tests: did the change only pass because the tests changed?
+
+Felix runs the tests a pull request ships. So a change that breaks something, and also edits,
+deletes or switches off the test that would have caught it, comes out green. When a PR touches
+existing test files, their helpers, fixtures or snapshots, or the command that runs the tests,
+Felix also runs the tests **as they were on the base branch** against the new code and adds an
+`old tests` row.
+
+If the old tests fail, that is **right when the behaviour was meant to change and a warning sign
+when it was not**. No program can tell those apart, so the row asks a person and never changes the
+verdict. On by default. It costs one more test run, and only on those PRs: any other PR gets no row.
+
+What it does not do:
+
+- If the suite takes over 30 seconds, only the edited test files are run, one at a time (up to 10).
+  If there are none to run, the row says it did not run.
+- It cannot see tests switched off somewhere else, such as in `vitest.config.js`, `pytest.ini` or a
+  script that the test script calls.
+- Moving or renaming source files, or switching test runner, breaks the old tests honestly, so expect
+  the warning there.
+- A suite that cannot run twice in the same folder will fail here through no fault of the change.
+
+```json
+"oldTests": { "enabled": false }
+```
+
+### Planted bugs: would the tests notice? (opt-in)
+
+A passing test proves nothing about a line it never checks. With `plantedBugs.enabled`, Felix makes
+a small mistake on purpose in a line the PR added (a plus for a minus, `<` for `<=`, a number
+changed), runs the tests, and puts the line back. The `planted bugs` row says how many the tests
+noticed and which lines were missed. It fails, advisory only, when they noticed fewer than half.
+
+It plants up to `maxBugs` (8 by default, 30 at most) in JavaScript, TypeScript and Python files and
+stops after `budgetMs`, so it can add **up to 2 minutes**. The same commit always gets the same bugs.
+
+What it does not do:
+
+- **It cannot catch a test that expects the wrong answer.** That test notices every planted bug. Only
+  an answer worked out by someone else catches it.
+- If the suite takes over 30 seconds, only the test files the PR touches are run.
+- If the tests run a compiled copy that `commands.test` does not rebuild, a bug planted in the source
+  never reaches them and every one is reported as missed. Leave it off there.
+- If the suite cannot run twice in the same folder, every planted bug looks noticed. Leave it off there too.
+- Some planted bugs change nothing that matters. One miss is a hint to look, not a fault.
+
+```json
+"plantedBugs": { "enabled": true, "maxBugs": 8, "budgetMs": 120000 }
 ```
 
 ### Secrets scanning

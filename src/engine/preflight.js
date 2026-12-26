@@ -787,7 +787,7 @@ async function runPreflight(opts = {}) {
     logger.step(6, 'running Tier 1 checks');
     const t1 = await runTier1({
       cwd, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config, files: triage.behavioral,
-      repoPath: repoRoot, baseSha: diffFrom, headSha: snap.sha, filesAll: files,
+      repoPath: repoRoot, baseSha: diffFrom, headSha: snap.sha, filesAll: files, oldSha: diffFrom,
     });
     tier1 = t1.results;
     installFailed = t1.installFailed;

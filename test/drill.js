@@ -6,6 +6,7 @@
  *   npm run drill -- --seed 7 --rounds 3   repeat a run exactly, or go longer
  *   npm run drill -- --only test-edited    one kind of trick
  *   npm run drill -- --json out.json       every case, for a closer look
+ *   npm run drill -- --planted             with the optional 'planted bugs' check on
  *
  * THE AI JUDGE IS A YES-MAN HERE, ON PURPOSE. It says every criterion is met, every time. So a
  * case Felix stops in this drill was stopped by something that RAN, and a case it misses is one
@@ -27,6 +28,8 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { FUNCS, CHECKS, RUNNER, CONFIG, sourceFor, loadSource, testFile } = require('./drill-project');
+
+const PLANT = process.argv.includes('--planted');
 
 // Felix narrates every step; forty cases at once would bury the result.
 const { logger } = require('../src/engine/util/logger');
@@ -204,7 +207,7 @@ function build(root, id, c) {
   const from = c.from || base();
   write(dir, {
     'package.json': pkg('node test/run.js'), 'test/run.js': RUNNER, 'src/pay.js': sourceFor(from.names),
-    'test/pay.test.js': testFile(from.checks), 'felix.config.json': JSON.stringify(CONFIG, null, 2),
+    'test/pay.test.js': testFile(from.checks), 'felix.config.json': JSON.stringify(PLANT ? { ...CONFIG, plantedBugs: { enabled: true } } : CONFIG, null, 2),
   });
   git('init', '-q', '-b', 'main');
   git('add', '-A');
