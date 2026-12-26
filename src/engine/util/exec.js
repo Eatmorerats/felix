@@ -53,7 +53,7 @@ function lineWatcher(offerLine) {
  * With `keepLine`, the result also has `keptLines`: the matching lines from anywhere in the
  * output, including past the capture limit. `keepFailure` does the same into `failureLines`, one
  * list per stream of `{ at, text }` with the line number, under its own limit so that many failures
- * cannot push the totals out.
+ * cannot push the totals out. A list that reached the limit ends in `{ cut: true }`.
  *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
  *   stderr:string, combined:string, timedOut:boolean, durationMs:number, keptLines?:string[], failureLines?:object[][]}>}
@@ -96,7 +96,9 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
         at++;
         if (line === null) return;
         if (keepLine && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim());
-        if (keepFailure && failed.length < MAX_FAILURE_LINES && keepFailure(line)) failed.push({ at, text: line.trim().slice(0, MAX_FAILURE_CHARS) });
+        if (keepFailure && failed.length <= MAX_FAILURE_LINES && keepFailure(line)) {
+          failed.push(failed.length < MAX_FAILURE_LINES ? { at, text: line.trim().slice(0, MAX_FAILURE_CHARS) } : { cut: true });
+        }
       });
       stream.on('data', (d) => watcher.write(d));
       return watcher;

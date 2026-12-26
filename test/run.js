@@ -6694,6 +6694,15 @@ test('FAILURES — a reason never lands on another test', () => {
   assert.deepStrictEqual(failuresIn('FAILED t.py::test_net - assert 3800 == 3700'), ['`test_net`: `assert 3800 == 3700`']);
   assert.deepStrictEqual(failuresIn('FAILED t.py::test_cap - assert 7 <= 5'), ['`test_cap`: `assert 7 ≤ 5`']);
 });
+test('FAILURES — two tests with one name in two files are two tests, and a repeat is not', () => {
+  const vitest = ' FAIL  a.test.js > total\nAssertionError: expected 1 to be 2\n\n FAIL  b.test.js > total\nAssertionError: expected 3 to be 4';
+  assert.deepStrictEqual(failuresIn(vitest), ['`total`: now `1`, the test expects `2`', '`total`: now `3`, the test expects `4`']);
+  const jest = (file, got) => `FAIL ./${file} (5.6 s)\n  ● total\n\n    Expected: 9\n    Received: ${got}\n`;
+  assert.strictEqual(failuresIn(jest('a.test.js', 1) + jest('b.test.js', 2)).length, 2);
+  assert.strictEqual(failuresIn(jest('a.test.js', 1) + jest('a.test.js', 1)).length, 1, 'jest lists them all again at the end of a long run');
+  assert.strictEqual(failuresIn('FAILED a.py::test_x - KeyError\nFAILED b.py::test_x - KeyError').length, 2);
+  assert.strictEqual(failuresIn('✖ failing tests:\n✖ x (1ms)\n✖ x (2ms)').length, 2);
+});
 test('FAILURES — an old test says what the answer was and is, and a long list is cut with a count', () => {
   const text = Array.from({ length: 30 }, (_, i) => ` FAIL  a.test.js > t${i}\nAssertionError: expected -20300 to be -8523`).join('\n');
   const got = failuresIn(text, { old: true });
@@ -6751,6 +6760,8 @@ atest('FAILURES — a real failing run puts them on the row, past the output cap
       return results.find((r) => r.name === 'test');
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   };
+  const many = await runScript("for (let i = 0; i < 301; i++) console.log('Error: x\\n ✗ t' + i);", { keepFailure: isFailureLine });
+  assert.deepStrictEqual(failureLines(readFailures(many.failureLines)).slice(-1), ['and at least 295 more'], 'past the limit the count is a floor');
   const [failed, passed] = [await row(1), await row(0)];
   assert.deepStrictEqual(failureLines(failed.failures), ['`net pay`: now `1`, the test expects `2`']);
   assert.strictEqual(failed.tests.ran, 5);
