@@ -6110,7 +6110,7 @@ test('WRAPPED — a criterion over several indented lines is read whole', () => 
   assert.deepStrictEqual(extractCriteria(AC(
     '- [ ] With no earnings date, `auto_exit` emits **no**', '      exit order and logs', '      the reason once', '- [ ] Next one',
   )), ['With no earnings date, `auto_exit` emits **no** exit order and logs the reason once', 'Next one']);
-  assert.deepStrictEqual(extractCriteria(AC('- first half', '\tsecond half', '1. a numbered', '   one')), ['first half second half', 'a numbered one']);
+  assert.deepStrictEqual(extractCriteria(AC('- first half', '\tsecond half', '1. a numbered', ' one')), ['first half second half', 'a numbered one']);
   assert.deepStrictEqual(extractCriteria('- [ ] no heading at all,\r\n  still whole\r\n'), ['no heading at all, still whole']);
 });
 test('WRAPPED — the judge is shown the whole criterion', () => {

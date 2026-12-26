@@ -70,7 +70,7 @@ function extractCriteria(text = '') {
     open = false;
     // Indented under an item that is still open: more of that item, even when it is all bold and
     // would otherwise read as a heading.
-    const more = wasOpen && /^(?:\s{2,}|\t)/.test(raw);
+    const more = wasOpen && /^\s/.test(raw);
     if (/^#{1,6}\s/.test(line) || (!more && /^\*\*.+\*\*:?$/.test(line))) {
       inSection = CRITERIA_HEADING.test(line);
       if (CRITERIA_HEADING.test(line)) sawAnyHeading = true;
