@@ -6119,8 +6119,8 @@ test('WRAPPED — the judge is shown the whole criterion', () => {
 });
 test('WRAPPED — these end a criterion', () => {
   for (const end of ['', '### Notes', '- another item', '> a quote', '| a | table |', '```js', '~~~', '<!-- hidden -->', '---', '* * *']) {
-    const [first] = extractCriteria(AC('- the criterion', end && `  ${end}`, '  later words'));
-    assert.strictEqual(first, 'the criterion', JSON.stringify(end));
+    const got = extractCriteria(AC('- the criterion', end && `  ${end}`, '  later words'));
+    assert.deepStrictEqual(got, ['the criterion', ...(end === '- another item' ? ['another item later words'] : [])], JSON.stringify(end));
   }
   assert.deepStrictEqual(extractCriteria(AC('- the criterion', '**Notes**', '  later words', '- not a criterion')), ['the criterion']);
 });
@@ -6134,6 +6134,14 @@ test('WRAPPED — one-line criteria and their fingerprint are unchanged, and re-
   const one = print(AC('- [ ] The total is never below zero', '- [ ] The tests pass'));
   assert.strictEqual(print(AC('- [ ] The total is never', '      below zero', '- [ ] The tests', '  pass')), one);
   assert.strictEqual(one, 'db9b9f4e3fcf859156ce5b15972015643b9d6526a2747212bac8c4d0b84333db');
+});
+test('WRAPPED — a wrapped line cannot carry a hidden line break into the comment or the prompt', () => {
+  assert.deepStrictEqual(extractCriteria(AC('- crit', '  a\rb\u2028c\u2029\td')), ['crit a b c d']);
+});
+test('WRAPPED — hostile lines are read quickly', () => {
+  const started = Date.now();
+  for (const mark of ['-', '+', '1.', '- [ ]']) extractCriteria(AC(`${mark}${' '.repeat(65000)}a\rb`, `  ${'* '.repeat(32000)}x`, `  ${' '.repeat(65000)}x`));
+  assert.ok(Date.now() - started < 1000, `${Date.now() - started} ms`);
 });
 test('WRAPPED — a list item that starts with a plus sign counts', () => {
   assert.deepStrictEqual(extractCriteria(AC('+ [ ] with a box', '+ without one')), ['with a box', 'without one']);

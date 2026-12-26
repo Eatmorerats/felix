@@ -46,7 +46,8 @@ function linkedIssueNumbers(prBody = '') {
 
 // What ends a list item that has run onto another line: a blank line, a quote, a table row, a code
 // fence, an HTML comment or a horizontal rule. Headings and new items are handled before this.
-const ITEM_END = /^$|^(?:>|\||```|~~~|<!--|(?:[-*_]\s*){3,}$)/;
+const RULE = /^(?:[-*_]\s*){3,}$/;
+const ITEM_END = /^$|^(?:>|\||```|~~~|<!--)/;
 
 /**
  * Extract the criteria from a markdown blob.
@@ -76,7 +77,8 @@ function extractCriteria(text = '') {
       continue;
     }
     // Checkbox / bullet items.
-    const item = line.match(/^[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/) || line.match(/^\d+[.)]\s+(.+)$/);
+    // The text starts at a non-space: `\s+(.+)` took 12 seconds on one hostile 65 KB line.
+    const item = line.match(/^[-*+]\s+(?:\[[ xX]\]\s+)?(\S.*)$/) || line.match(/^\d+[.)]\s+(\S.*)$/);
     if (item) {
       const txt = item[1].trim();
       // If we found a criteria heading, only take items under it; otherwise take
@@ -87,10 +89,11 @@ function extractCriteria(text = '') {
         // source cannot know what the merged set costs. The maximum is enforced once, on the
         // merged set, in buildSpec. Both are asked once the item is whole.
         out.push(txt);
-        open = true;
+        open = !RULE.test(line); // "* * *" is a line across the page, not an item
       }
-    } else if (more && !ITEM_END.test(line)) {
-      out[out.length - 1] += ` ${line}`;
+    } else if (more && !ITEM_END.test(line) && !RULE.test(line)) {
+      // Any odd line break left inside would forge extra lines in the comment and the judge's prompt.
+      out[out.length - 1] += ` ${line.replace(/\s+/g, ' ')}`;
       open = true;
     }
   }
