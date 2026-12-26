@@ -16,6 +16,7 @@ const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
 const { LABELS, createClock } = require('./timing');
 const { isSummaryLine, parseTestCount } = require('./test-count');
+const { isFailureLine, readFailures } = require('./failed-tests');
 const { buildCleanEnv } = require('./util/env');
 const { resolveWorkdir } = require('./config');
 const { wrapCommand, resolveIsolation } = require('./isolation');
@@ -121,7 +122,7 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
   logger.step('T1', `${name}: ${cmd}${isolation && isolation.mode === 'docker' ? ' [docker]' : ''}`);
   // Only the test row is counted. Its total is printed last, past what `output` keeps.
   const counted = name === 'test';
-  const r = await run(finalCmd, { cwd, env, timeoutMs, ...(counted ? { keepLine: isSummaryLine } : {}) });
+  const r = await run(finalCmd, { cwd, env, timeoutMs, ...(counted ? { keepLine: isSummaryLine, keepFailure: isFailureLine } : {}) });
   const exited = r.code === 0 && !r.timedOut;
   const matched = !wanted || String(r.combined || '').includes(wanted);
   let detail;
@@ -137,6 +138,7 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
     detail,
     output: tail(r.combined, 4000),
     ...(counted && !r.timedOut ? { tests: parseTestCount(r.keptLines) } : {}),
+    ...(counted && !exited ? { failures: readFailures(r.failureLines) } : {}),
   };
 }
 
