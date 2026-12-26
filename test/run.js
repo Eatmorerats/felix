@@ -76,7 +76,7 @@ let failed = 0;
 // FELIX_TEST_GROUP="2/4" runs every fourth test, starting at the second. test/all.js starts one
 // process per group, because most of the time here goes on waiting for git, not on computing.
 const [GROUP, GROUPS] = (process.env.FELIX_TEST_GROUP || '1/1').split('/').map(Number);
-if (!(GROUP >= 1 && GROUP <= GROUPS)) throw new Error(`FELIX_TEST_GROUP must look like 2/4, got ${process.env.FELIX_TEST_GROUP}`);
+if (![GROUP, GROUPS].every(Number.isInteger) || GROUP < 1 || GROUP > GROUPS) throw new Error(`FELIX_TEST_GROUP must look like 2/4, got ${process.env.FELIX_TEST_GROUP}`);
 let defined = 0;
 const mine = () => defined++ % GROUPS === GROUP - 1;
 
@@ -6118,6 +6118,12 @@ test('GROUPS — a group that crashes or exits badly is never a pass', () => {
   assert.match(tally([groupOf('1/2', 3, 0, 5), { name: '2/2', code: 0, out: '' }]).problems[0], /stopped before it finished/);
   assert.match(tally([groupOf('1/1', 5, 0, 5, 1)]).problems[0], /exit 1/);
 });
+test('GROUPS — one group on its own still reports its total, and a nonsense group is refused', () => {
+  const { spawnSync } = require('child_process');
+  const start = (group) => spawnSync(process.execPath, [__filename], { env: { ...process.env, FELIX_TEST_GROUP: group }, encoding: 'utf8' });
+  for (const bad of ['1.5/4', '0/4', '5/4', 'x', '1/0']) assert.match(start(bad).stderr, /FELIX_TEST_GROUP must look like 2\/4/, bad);
+  assert.match(fs.readFileSync(__filename, 'utf8'), /process\.env\.FELIX_TEST_GROUP \? `, \$\{defined\} defined`/);
+});
 test('GROUPS — a test that no group ran is caught', () => {
   assert.deepStrictEqual(tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 1, 0, 5)]).problems, ['4 tests ran, but the file defines 5']);
   assert.match(tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 2, 0, 6)]).problems[0], /disagree/);
@@ -6130,6 +6136,6 @@ test('GROUPS — a test that no group ran is caught', () => {
     try { await t.fn(); console.log(`  ✓ ${t.name}`); passed++; }
     catch (e) { console.error(`  ✗ ${t.name}\n    ${e.message}`); failed++; }
   }
-  console.log(`\n${passed} passed, ${failed} failed${GROUPS > 1 ? `, ${defined} defined` : ''}`);
+  console.log(`\n${passed} passed, ${failed} failed${process.env.FELIX_TEST_GROUP ? `, ${defined} defined` : ''}`);
   process.exit(failed ? 1 : 0);
 })();
