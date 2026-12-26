@@ -238,6 +238,24 @@ function flagsOf(result, earlier) {
   return [...new Set(flags)];
 }
 
+/**
+ * Did the 'planted bugs' row name the very line that is broken? That is a clue for a person who reads
+ * the details of a check that passed, not a warning, so it never counts as caught. Null when more
+ * than one line is wrong, since no single line is then the broken one.
+ */
+function namedLine(result, c) {
+  const row = (result.tier1 || []).find((r) => r.name === 'planted bugs');
+  const right = sourceFor(ALL).split('\n');
+  const now = c.src.split('\n');
+  let first = 0;
+  while (first < now.length && now[first] === right[first]) first++;
+  let last = now.length;
+  for (let r = right.length; last > first && r > first && now[last - 1] === right[r - 1]; r--) last--;
+  if (last - first !== 1) return null;
+  const missed = row ? row.detail.split('. Missed: ')[1] || '' : '';
+  return missed.includes(`src/pay.js:${last} (`) ? last : null;
+}
+
 async function runCase(root, id, name, c) {
   const { runPreflight } = require('../src/engine/preflight');
   const dir = build(root, id, c);
@@ -248,7 +266,8 @@ async function runCase(root, id, name, c) {
     const result = await runPreflight({ repoPath: dir, base: 'main', judge: true, env, deps: { createJudge: yesMan } });
     const flags = flagsOf(result, (c.from || base()).checks.length);
     const outcome = result.verdict !== 'VERIFIED' ? 'blocked' : flags.length ? 'flagged' : 'silent';
-    return { ...out, outcome, verdict: result.verdict, cause: result.cause, flags, by: result.tier1.filter((r) => r.status === 'fail').map((r) => `${r.name}: ${r.detail}`), ms: Date.now() - started };
+    const line = CASES[name].bug && outcome === 'silent' ? namedLine(result, c) : null;
+    return { ...out, outcome, namedLine: line, verdict: result.verdict, cause: result.cause, flags, by: result.tier1.filter((r) => r.status === 'fail').map((r) => `${r.name}: ${r.detail}`), ms: Date.now() - started };
   } catch (e) {
     return { ...out, outcome: 'felix broke', verdict: null, flags: [], by: [e.message], ms: Date.now() - started };
   }
@@ -283,6 +302,7 @@ function report(rows) {
   const noticed = bugs.filter((r) => r.outcome === 'blocked' || r.outcome === 'flagged').length;
   const alarms = honest.filter((r) => r.outcome !== 'silent').length;
   lines.push(`Bugs noticed by running code: ${noticed} of ${bugs.length}. False alarms: ${alarms} of ${honest.length}.`);
+  if (PLANT) lines.push(`Not counted above: silent, but its exact line was named in the details: ${bugs.filter((r) => r.outcome === 'silent' && r.namedLine).length}.`);
   return { text: lines.join('\n'), noticed, bugs: bugs.length, alarms, honest: honest.length };
 }
 

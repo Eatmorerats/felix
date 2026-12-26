@@ -56,8 +56,8 @@ const NAMED = new Map([
   ['lint', { subject: 'the lint check', pass: 'the lint check passed', fail: 'the lint check reported problems' }],
   ['typecheck', { subject: 'the type check', pass: 'the type check passed', fail: 'the type check reported problems' }],
   ['crap', { subject: 'the complexity check', pass: 'the complexity check passed', fail: 'the complexity check flagged functions' }],
-  ['old tests', { subject: 'the old versions of the tests this change edited', pass: 'the old versions of the tests this change edited still pass', fail: 'the old versions of the tests this change edited fail with the new code, so confirm the behaviour was meant to change' }],
-  ['planted bugs', { subject: 'the planted-bugs check', pass: 'the tests noticed most of the bugs Felix planted in the changed lines', fail: 'the tests missed most of the bugs Felix planted in the changed lines, so they could miss a real one' }],
+  ['old tests', { subject: 'the old versions of the tests this change edited', pass: (c) => (/^the old test command still succeeds with the new code/.test(c.detail) ? 'the old test command still succeeds with the new code' : 'the test command still succeeds with the old versions of the test files this change edited put back'), fail: 'the old versions of the tests this change edited fail with the new code, so confirm the behaviour was meant to change', skip: 'running the old versions of the tests this change edited gave no answer' }],
+  ['planted bugs', { subject: 'the planted-bugs check', pass: (c) => `the tests noticed most of the bugs Felix planted in the changed lines${/\. Missed: /.test(c.detail) ? ', but not all: the checks list names each spot they missed' : ''}`, fail: 'the tests missed most of the bugs Felix planted in the changed lines, so they could miss a real one' }],
   ['deps', { subject: 'the dependency-direction check', pass: 'the dependency-direction check passed', fail: 'the dependency-direction check flagged new problems' }],
 ]);
 
@@ -149,10 +149,10 @@ function tier1Lines(tier1) {
     } else if (id.type === 'named') {
       const i = id.info;
       let text;
-      if (st === 'pass') text = i.pass;
+      if (st === 'pass') text = typeof i.pass === 'function' ? i.pass(c) : i.pass;
       else if (st === 'fail') text = i.fail;
       else if (c.detail === 'no command configured') text = i.none || `${i.subject} is not configured`;
-      else text = `${i.subject} did not run${c.detail === 'install failed' ? ' (install failed)' : ''}`;
+      else text = i.skip || `${i.subject} did not run${c.detail === 'install failed' ? ' (install failed)' : ''}`;
       lists[st].push({ text, soft });
     } else if (id.type === 'testOne') {
       const g = group(st, soft, 'testOne', (gr) => {

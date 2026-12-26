@@ -11,13 +11,14 @@
  * old file is unlinked, and the new one is created with 'wx', which refuses an existing name.
  *
  * Honest limit: the checks and the write are separate steps. A process the pull request left
- * running could swap a folder between them, and Node has no openat() to close that gap.
+ * running could swap a folder between them, and Node has no openat() to close that gap. So the
+ * callers must not write at all once a container may have outlived its step (see after-tests.js).
  */
 
 const fs = require('fs');
 const path = require('path');
 
-const MAX_KEEP_BYTES = 64 * 1024 * 1024; // what we will hold in memory to put back
+const MAX_KEEP_BYTES = 64 * 1024 * 1024; // what we will hold in memory to put back, all files together
 
 /** Refused, or could not be done. The caller reports it as "did not run", never as a result. */
 class SwapError extends Error {}
@@ -48,7 +49,7 @@ function partsOf(rel) {
   const parts = rel.split('/');
   for (const p of parts) {
     if (p === '' || p === '.' || p === '..') refuse(rel, 'not a plain path inside the sandbox');
-    if (p.toLowerCase() === '.git') refuse(rel, "git's own files");
+    if (/^(\.git|git~\d+)$/i.test(p)) refuse(rel, "git's own files");
     // Windows reads these as a separator, a drive or stream, and nothing at all.
     if (process.platform === 'win32' && /[\\:]|[. ]$/.test(p)) refuse(rel, 'not a plain name on Windows');
   }
@@ -57,11 +58,13 @@ function partsOf(rel) {
 
 /**
  * @param {string} rootDir  the sandbox. Nothing outside it is ever written or removed.
+ * @param {number} [maxKeep]  bytes held at once; one file more than that is refused
  * @returns {{read:Function, put:Function, restore:Function}} all three throw SwapError
  */
-function createSwap(rootDir) {
+function createSwap(rootDir, maxKeep = MAX_KEEP_BYTES) {
   const root = path.resolve(rootDir); // not realpath: were the root itself now a link, that would follow it
   const undo = [];
+  let kept = 0;
 
   /** The full path, once every folder above it is proved real. Null when one is missing. */
   function locate(rel, { make = false, note = () => {} } = {}) {
@@ -89,7 +92,7 @@ function createSwap(rootDir) {
     if (!st) return { kind: 'none' };
     if (st.isSymbolicLink()) return { kind: 'link', target: fs.readlinkSync(abs) };
     if (!st.isFile()) refuse(rel, 'not an ordinary file');
-    if (st.size > MAX_KEEP_BYTES) refuse(rel, 'too large to put back');
+    if (st.size + kept > maxKeep) refuse(rel, 'too large to put back');
     // NOFOLLOW and NONBLOCK do not exist on Windows; elsewhere they stop a file that turned into
     // a link or a pipe since the line above.
     const c = fs.constants;
@@ -156,6 +159,7 @@ function createSwap(rootDir) {
       if (!abs) return;
       const was = look(rel, abs);
       if (was.kind === 'none' && data === null) return;
+      if (was.data) kept += was.data.length;
       undo.push({ rel, was }); // before anything changes, so a failure below is still undone
       clear(rel, abs);
       if (data !== null) create(abs, data, was.kind === 'file' ? was.mode : mode);
@@ -171,6 +175,7 @@ function createSwap(rootDir) {
     const failed = [];
     while (undo.length) {
       const { rel, was, folder } = undo.pop();
+      if (was && was.data) kept -= was.data.length;
       try {
         if (folder) {
           const abs = locate(folder);

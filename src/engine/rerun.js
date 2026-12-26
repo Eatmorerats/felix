@@ -76,18 +76,18 @@ function rootFiles(root, sha) {
 }
 
 // ── Which files are tests ────────────────────────────────────────────────────────────────────
-const TEST_DIRS = /(^|\/)(tests?|__tests__|specs?|__snapshots__|__mocks__|__fixtures__|fixtures)\//i;
-const TEST_SETUP = /(^|\/)(conftest\.py|(jest|vitest)\.setup\.[^/]+|setupTests\.[^/]+)$/;
+const TEST_DIRS = /(^|\/)(tests?|__tests__|specs?|__snapshots__|__mocks__|mocks|__fixtures__|fixtures)\//i;
+const TEST_SETUP = /(^|\/)(conftest\.py|(jest|vitest)\.setup\.[^/]+|setupTests\.[^/]+|test-(setup|utils)\.[^/]+)$/;
 
 /**
- * A matcher for test files, from the config's file patterns. One that also matches ordinary source
- * is dropped: Rust's is "every .rs file", and rolling THOSE back would test the old program with
- * the old tests and always pass.
+ * A matcher for test files, from the BASE branch's file pattern, never the pull request's. One that
+ * also matches ordinary source is dropped: Rust's is "every .rs file", and rolling THOSE back would
+ * test the old program with the old tests and always pass.
  */
-function testMatcher(...patterns) {
-  const real = [...new Set(patterns.filter(Boolean))].map((p) => picomatch(p))
-    .filter((m) => !['src/lib.rs', 'src/index.js', 'src/index.ts', 'src/main.py', 'main.go'].some((f) => m(f)));
-  return (file) => real.some((m) => m(file));
+function testMatcher(pattern) {
+  const m = picomatch(pattern || '**/*.{test,spec}.*');
+  const all = ['src/lib.rs', 'src/index.js', 'src/index.ts', 'src/main.py', 'main.go'].some((f) => m(f));
+  return (file) => !all && m(file);
 }
 
 /** A test, or something tests lean on: a helper, a fixture, a snapshot, a setup file. */
@@ -105,44 +105,74 @@ function nameSome(names, max = 5) {
 const row = (name, status, detail, output = '') => ({ name, tier: 1, status, hard: false, detail, output });
 
 // ── Running the tests again ──────────────────────────────────────────────────────────────────
+/** A name every shell takes as it stands, and no program reads as an option. */
+const isPlain = (file) => /^(?!-)[A-Za-z0-9_@./+,=-]+$/.test(file);
+
 /**
- * The files that can be handed to testOne, and a note about any that cannot. The name goes into a
- * shell command, so an unusual one is left out rather than quoted, as is one that reads as an option.
+ * The testOne command for one file, or null when the name cannot safely go into a command. Spaces and
+ * ( ) [ ] are quoted, which both kinds of shell take literally inside quotes. Every other odd
+ * character is refused, and so is a `{file}` that sits part-way through quotes of its own.
  */
-function oneByOne(files) {
-  const plain = files.filter((f) => /^(?!-)[A-Za-z0-9_@./+,=-]+$/.test(f));
-  const notes = [];
-  if (plain.length < files.length) notes.push(`left out ${files.length - plain.length} with unusual characters in the name`);
-  if (plain.length > MAX_ONE_FILES) notes.push(`only the first ${MAX_ONE_FILES} of ${plain.length}`);
-  return { files: plain.slice(0, MAX_ONE_FILES), notes };
+function oneFile(testOne, file, platform = process.platform) {
+  if (!testOne.trim()) return null;
+  if (isPlain(file)) return testOne.split('{file}').join(file);
+  if (!/^(?!-)[A-Za-z0-9_@./+,=()[\] -]+$/.test(file)) return null;
+  const parts = testOne.split('{file}');
+  const quote = platform === 'win32' ? '"' : "'";
+  let out = parts[0];
+  for (let i = 1; i < parts.length; i++) {
+    const inside = (out.match(/["']/g) || []).length % 2 === 1;
+    const wrapped = inside && /["']$/.test(out) && parts[i][0] === out[out.length - 1];
+    if (inside && !wrapped) return null;
+    out += (wrapped ? file : quote + file + quote) + parts[i];
+  }
+  return out;
 }
 
 /**
  * Run commands in turn, jailed and without network exactly like the test step, until one fails or
  * all are done.
  *
- * @param {Array<{cmd:string, timeoutMs:number}>} steps
+ * @param {Array<{cmd:string, timeoutMs:number, first?:boolean}>} steps  nothing follows a failed `first`
  * @param {number} [limitMs]  a ceiling on the whole lot, on top of each step's own
- * @returns {Promise<{ok:boolean, timedOut:boolean, how:string, output:string, ms:number}>}
+ * @returns {Promise<{ok:boolean, failed:Array, timedOut:boolean, outOfTime:boolean, stuck:boolean,
+ *   how:string, output:string, ms:number}>}
+ *   `failed` holds the steps that did not pass, and `how` says what happened to the first.
+ *   `outOfTime`: cut off by limitMs, not by a step's own limit. `stuck`: a step timed out under docker,
+ *   where the container may still be running, so the caller must not write to the sandbox again.
  */
 async function runSteps(steps, { cwd, env, isolation, limitMs = Infinity, keepGoing = false }) {
   const started = Date.now();
   const said = { good: [], bad: [] };
+  const failed = [];
   let bad = null;
-  for (const { cmd, timeoutMs } of steps) {
-    const ms = Math.max(1, Math.min(timeoutMs, limitMs - (Date.now() - started)));
-    const r = await run(wrapCommand(cmd, { isolation, cwd, network: 'deny' }), { cwd, env, timeoutMs: ms });
+  let outOfTime = false;
+  let stuck = false;
+  for (const step of steps) {
+    const left = limitMs - (Date.now() - started);
+    if (left <= 0) {
+      failed.push(step);
+      if (!bad) bad = { timedOut: true, how: 'the time allowed ran out' };
+      outOfTime = true;
+      break;
+    }
+    const ms = Math.min(step.timeoutMs, left);
+    const r = await run(wrapCommand(step.cmd, { isolation, cwd, network: 'deny' }), { cwd, env, timeoutMs: ms });
     const ok = r.code === 0 && !r.timedOut;
     said[ok ? 'good' : 'bad'].push(r.combined);
-    if (!ok && !bad) bad = { timedOut: r.timedOut, how: r.timedOut ? `timed out after ${ms}ms` : `exit ${r.code} in ${r.durationMs}ms` };
-    if (!ok && !keepGoing) break;
+    if (ok) continue;
+    failed.push(step);
+    if (!bad) bad = { timedOut: r.timedOut, how: r.timedOut ? `timed out after ${ms}ms` : `exit ${r.code} in ${r.durationMs}ms` };
+    outOfTime = r.timedOut && ms < step.timeoutMs;
+    stuck = r.timedOut && isolation.mode === 'docker';
+    if (!keepGoing || step.first || outOfTime || stuck) break;
   }
   // Failures last, because the end is what survives the cut.
   const output = tail([...said.good, ...said.bad].join('\n'), 4000);
-  return { ok: !bad, timedOut: false, how: '', ...bad, output, ms: Date.now() - started };
+  return { ok: !bad, failed, timedOut: false, how: '', ...bad, outOfTime, stuck, output, ms: Date.now() - started };
 }
 
 module.exports = {
-  FAST_MS, isBlob, changesBetween, readBlobs, rootFiles, testMatcher, inTestTree,
-  shown, nameSome, row, oneByOne, runSteps,
+  FAST_MS, MAX_ONE_FILES, isBlob, changesBetween, readBlobs, rootFiles, testMatcher, inTestTree,
+  shown, nameSome, row, isPlain, oneFile, runSteps,
 };

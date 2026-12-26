@@ -17,6 +17,7 @@ const { run, tail } = require('./util/exec');
 const { buildCleanEnv } = require('./util/env');
 const { resolveWorkdir } = require('./config');
 const { wrapCommand, resolveIsolation } = require('./isolation');
+const { oneFile } = require('./rerun');
 const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
 const { runDepsCheck } = require('./deps');
@@ -132,6 +133,8 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
     hard,
     detail,
     output: tail(r.combined, 4000),
+    // Under docker the container may still be running, and later steps need to know (after-tests.js).
+    ...(r.timedOut ? { timedOut: true } : {}),
   };
 }
 
@@ -303,6 +306,7 @@ async function externalScanBoth(check, head, { repoRoot, files }) {
   }
   return {
     ...merged,
+    ...(atHead.timedOut ? { timedOut: true } : {}),
     status: failed.length || relocated ? 'fail' : 'pass',
     detail: [failed.length ? `failed in the ${failed.join('; and in the ')}` : '', relocated].filter(Boolean).join('; ')
       || 'passed in the merged and PR-head trees',
@@ -491,7 +495,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
       const started = Date.now();
       const one = await runCheck({
         name: `testOne: ${file}`, hard: false,
-        cmd: subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
+        cmd: oneFile(c.testOne, at) || subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
       });
       targeted.set(at, { status: one.status, ms: Date.now() - started });
       results.push(one);
@@ -502,7 +506,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   // Neither says anything when the tests failed: that is already reported.
   if (testResult.status === 'pass') {
     results.push(...await runReruns(reruns, {
-      root: scanRoot, cwd, env, isolation, config, files: filesAll || files, testMs, targeted, fastMs,
+      root: scanRoot, cwd, env, isolation, config, files: filesAll || files, testMs, targeted, fastMs, earlier: results,
     }));
   }
 

@@ -45,11 +45,25 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
     child.stdout.on('data', (d) => cap(d, false));
     child.stderr.on('data', (d) => cap(d, true));
 
+    let grace;
+    // Stop listening. Something that outlived the kill can hold our pipes open, and then 'close'
+    // never comes and Felix would wait for as long as it lives.
+    const letGo = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish(child.exitCode, child.signalCode);
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
+      grace = setTimeout(letGo, 5000);
       try {
         if (process.platform !== 'win32' && child.pid) {
           process.kill(-child.pid, 'SIGKILL');
+        } else if (child.exitCode !== null || child.signalCode !== null) {
+          // The shell is gone, so its number may by now belong to somebody else's program. Do not aim
+          // at it. What is left is a program the shell started, which there is no safe way to find.
+          letGo();
         } else {
           // Windows has no process groups. Killing only the shell leaves the program it started
           // running and holding our pipes, so 'close' never comes and Felix waits for ever.
@@ -65,6 +79,7 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
       const combined = (stdout + (stderr ? `\n${stderr}` : '')).trim();
       resolve({
         code,

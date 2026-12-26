@@ -116,12 +116,12 @@
   },
 
   "oldTests": {
-    "$comment": "ON by default, SOFT. When a PR edits, deletes or renames existing test files (or their helpers, fixtures and snapshots), or changes the command that runs the tests, Felix also runs the tests as they were on the base branch against the new code. If they fail, an 'old tests' row says so. That is right when the behaviour was meant to change and a warning sign when it was not, so it asks a person and never changes the verdict. Costs one more test run, only on those PRs. No row at all otherwise.",
+    "$comment": "ON by default, SOFT. When a PR edits, deletes or renames existing test files (or their helpers, fixtures and snapshots), or changes the command that runs the tests, Felix also runs the tests as they were on the base branch against the new code. If they fail, an 'old tests' row says so. That is right when the behaviour was meant to change and a warning sign when it was not, so it asks a person and never changes the verdict. Costs one more test run, only on those PRs, and a second one when the old tests fail, to check the suite can run twice at all. No row at all otherwise.",
     "enabled": true
   },
 
   "plantedBugs": {
-    "$comment": "OFF by default, SOFT. Felix makes small deliberate mistakes in the JS, TS and Python lines the PR added, one at a time, runs the tests for each and puts the line back. The 'planted bugs' row says how many the tests noticed, and fails (advisory) below half. maxBugs is 1 to 30. budgetMs is the most time it may take. A test that expects the wrong answer still notices planted bugs, so this cannot catch one.",
+    "$comment": "OFF by default, SOFT. Felix makes small deliberate mistakes in the JS, TS and Python lines the PR added, one at a time, runs the tests for each and puts the line back. The 'planted bugs' row says how many the tests noticed, and fails (advisory) below half. maxBugs is 1 to 30. budgetMs is the most time it may take. Not run under docker isolation. A test that expects the wrong answer still notices planted bugs, so this cannot catch one.",
     "enabled": false,
     "maxBugs": 8,
     "budgetMs": 120000

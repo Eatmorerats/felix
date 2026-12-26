@@ -23,11 +23,14 @@ const { createSwap, SwapError } = require('./swap');
 const { isLikelyGenerated } = require('./crap');
 const { resolvePlantedBugs } = require('./config');
 const {
-  isBlob, readBlobs, testMatcher, inTestTree, shown, nameSome, row, oneByOne, runSteps,
+  MAX_ONE_FILES, isBlob, readBlobs, inTestTree, shown, nameSome, row, oneFile, runSteps,
 } = require('./rerun');
 const { logger } = require('./util/logger');
 
 const NAME = 'planted bugs';
+const MAX_SITES = 2000; // places to choose from; choosing among millions would take minutes
+const NOT_TWICE = 'the tests do not pass when run a second time in the same folder, so this check cannot tell anything';
+const LEFTOVERS = 'a planted bug left something behind that makes the unchanged tests fail too, so this check cannot tell anything';
 const SOURCE = /\.([cm]?js|jsx|tsx?|py)$/i;
 const NOT_SOURCE = /(\.config\.[^/]+|\.d\.ts|\.min\.js)$|(^|\/)(node_modules|vendor|dist)\//i;
 
@@ -221,17 +224,35 @@ function choose(sites, max, seed) {
 }
 
 /**
- * Decide, before any of the pull request's code runs, what would be planted. Null when the check is
- * off or there is nowhere to plant. Throws when git cannot be read.
+ * Keeps at most `max` of whatever it is given, spread evenly over the lot, without holding the lot.
+ * The same things in the same order always leave the same ones.
  */
-function planPlantedBugs({ root, headSha, changes, files, config }) {
+function evenly(max) {
+  let kept = [];
+  let every = 1;
+  let seen = 0;
+  return {
+    add(x) {
+      if (seen++ % every) return;
+      kept.push(x);
+      if (kept.length > max) { kept = kept.filter((_, i) => i % 2 === 0); every *= 2; }
+    },
+    get kept() { return kept; },
+  };
+}
+
+/**
+ * Decide, before any of the pull request's code runs, what would be planted. Null when the check is
+ * off or there is nowhere to plant. Throws when git cannot be read. `isTest` is the base branch's
+ * answer to which files are tests, so a pull request cannot call its own source a test to be left alone.
+ */
+function planPlantedBugs({ root, headSha, changes, files, config, isTest }) {
   const opts = resolvePlantedBugs(config.plantedBugs);
   if (!opts.enabled) return null;
-  const isTest = testMatcher((config.test && config.test.filePattern) || '**/*.{test,spec}.*');
   const wanted = files.filter((f) => f.patch && SOURCE.test(f.filename) && !NOT_SOURCE.test(f.filename)
     && !inTestTree(f.filename, isTest) && changes.has(f.filename) && isBlob(changes.get(f.filename).newMode));
   const blobs = readBlobs(root, wanted.map((f) => changes.get(f.filename).newSha));
-  const sites = [];
+  const sites = evenly(MAX_SITES);
   const texts = new Map();
   for (const f of wanted) {
     const data = blobs.get(changes.get(f.filename).newSha);
@@ -241,11 +262,11 @@ function planPlantedBugs({ root, headSha, changes, files, config }) {
     const lines = text.split(/\r?\n/);
     const code = maskCode(text, /\.py$/i.test(f.filename)).split(/\r?\n/);
     for (const line of placeLines(addedLines(f.patch), lines)) {
-      for (const m of mistakesOn(code[line - 1], f.filename)) sites.push({ file: f.filename, line, ...m });
+      for (const m of mistakesOn(code[line - 1], f.filename)) sites.add({ file: f.filename, line, ...m });
     }
     texts.set(f.filename, text);
   }
-  const bugs = choose(sites, opts.maxBugs, headSha);
+  const bugs = choose(sites.kept, opts.maxBugs, headSha);
   if (!bugs.length) return null;
   // Slow suites run only the test files this change touches, so remember which those are.
   const tests = [...changes].filter(([file, c]) => c.newSha && isTest(file)).map(([file]) => file);
@@ -275,18 +296,27 @@ async function runPlantedBugs(plan, ctx) {
   let scope = '';
   if (!fast) {
     const passing = (testOne || '').trim() ? plan.tests.filter((f) => targeted.has(f) && targeted.get(f).status === 'pass') : [];
-    const { files, notes } = oneByOne(passing);
+    const files = passing.filter((f) => oneFile(testOne, f)).slice(0, MAX_ONE_FILES);
     if (!files.length) {
       return skip(plan.tests.length
-        ? ['the suite is too slow to run again and no test file this change edits passes on its own', ...notes].join('; ')
+        ? 'the suite is too slow to run again and no test file this change edits passes on its own'
         : 'the suite is too slow to run again and this change edits no test file');
     }
-    steps = files.map((f) => ({ cmd: testOne.split('{file}').join(f), timeoutMs: timeouts.testOneMs || 180000 }));
+    steps = files.map((f) => ({ cmd: oneFile(testOne, f), timeoutMs: timeouts.testOneMs || 180000 }));
     usual = files.reduce((sum, f) => sum + targeted.get(f).ms, 0);
     scope = `, running only the ${files.length} test file${files.length === 1 ? '' : 's'} it edits`;
   }
 
   const patience = Math.max(10000, usual * 5); // a mistake that loops for ever must not eat the budget
+  const timeLeft = () => plan.budgetMs - (Date.now() - started);
+  const noTime = 'the time allowed ran out before the first one';
+
+  // The unchanged code first, the same way. If that fails, every mistake would look noticed.
+  const first = timeLeft();
+  if (first < usual) return skip(noTime);
+  const control = await runSteps(steps, { ...ctx, limitMs: Math.min(first, patience) });
+  if (!control.ok) return skip(control.timedOut && first < patience ? noTime : NOT_TWICE);
+
   const missed = [];
   let planted = 0;
   let altered = 0;
@@ -296,8 +326,8 @@ async function runPlantedBugs(plan, ctx) {
   const swap = createSwap(ctx.root);
   logger.step('T1', `${NAME}: up to ${plan.bugs.length} in the changed lines`);
   for (const bug of plan.bugs) {
-    const left = plan.budgetMs - (Date.now() - started);
-    if (left < usual || left <= 0) break;
+    const left = timeLeft();
+    if (left < usual * 2 || left <= 0) break; // this one, and the unchanged tests again at the end
     tried++;
     try {
       const data = swap.read(bug.file);
@@ -324,20 +354,24 @@ async function runPlantedBugs(plan, ctx) {
     if (unsafe || !clean) break;
   }
 
+  // A test cut short by a mistake may not clean up, and then every later mistake looks noticed too.
+  if (clean && planted > missed.length
+    && !(await runSteps(steps, { ...ctx, limitMs: Math.min(timeLeft(), patience) })).ok) return skip(LEFTOVERS);
+
   if (!planted) {
     const why = unsafe ? 'could not change the code safely'
       : altered ? 'the build step rewrote the changed files'
-      : 'the time allowed ran out before the first one';
+      : noTime;
     return { row: row(NAME, 'skip', `did not run: ${why}`), clean };
   }
   const noticed = planted - missed.length;
   const untried = plan.bugs.length - tried;
   const detail = `the tests noticed ${noticed} of ${planted} bug${planted === 1 ? '' : 's'} Felix planted in the changed lines${scope}`
     + (untried > 0 ? ` (time ran out for ${untried} more)` : '')
-    + (missed.length ? `. Missed: ${nameSome(missed.map((b) => `${shown(b.file)}:${b.line} (${b.kind})`))}` : '');
+    + (missed.length ? `. Missed: ${nameSome(missed.map((b) => `${shown(b.file)}:${b.line} (${b.kind})`), missed.length)}` : '');
   return { row: row(NAME, noticed * 2 < planted ? 'fail' : 'pass', detail), clean };
 }
 
 module.exports = {
-  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, addedLines, placeLines, choose, withBug, NAME,
+  planPlantedBugs, runPlantedBugs, maskCode, mistakesOn, addedLines, placeLines, choose, evenly, withBug, NAME,
 };

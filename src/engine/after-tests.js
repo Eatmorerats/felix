@@ -8,7 +8,7 @@
  */
 
 const { resolveOldTests, resolvePlantedBugs } = require('./config');
-const { FAST_MS, changesBetween, row } = require('./rerun');
+const { FAST_MS, changesBetween, testMatcher, row } = require('./rerun');
 const oldTests = require('./old-tests');
 const plantedBugs = require('./planted-bugs');
 const { logger } = require('./util/logger');
@@ -31,32 +31,51 @@ function planReruns({ root, oldSha, headSha, config, files }) {
       return { skip: 'did not run: could not read what this change edited from git' };
     }
   };
-  const changes = attempt(() => changesBetween(root, oldSha));
+  // Which files are tests is the BASE branch's answer. The pull request's own is never used.
+  const read = attempt(() => {
+    const before = oldTests.configAt(root, oldSha);
+    const after = oldTests.configAt(root, 'HEAD');
+    return { before, after, changes: changesBetween(root, oldSha), isTest: testMatcher(before.test && before.test.filePattern) };
+  });
   const plan = (want, fn) => {
     if (!want) return null;
-    return changes.skip ? changes : attempt(fn);
+    return read.skip ? read : attempt(fn);
   };
   return {
-    old: plan(wantOld, () => oldTests.planOldTests({ root, oldSha, changes, config })),
-    planted: plan(wantPlanted, () => plantedBugs.planPlantedBugs({ root, headSha, changes, files: files || [], config })),
+    old: plan(wantOld, () => oldTests.planOldTests({ root, config, ...read })),
+    planted: plan(wantPlanted, () => plantedBugs.planPlantedBugs({ root, headSha, files: files || [], config, ...read })),
   };
 }
 
 /** Run whichever checks have a plan, old tests first. Only call this when the tests passed. */
-async function runReruns(plans, { config, testMs, fastMs = FAST_MS, ...rest }) {
+async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = [], ...rest }) {
   const c = config.commands || {};
   const ctx = {
     ...rest, testMs, fast: testMs <= fastMs, timeouts: config.timeouts || {},
-    workdir: config.workdir, test: c.test, testOne: c.testOne,
+    workdir: config.workdir, test: c.test, testOne: c.testOne, preTest: c.preTest,
   };
   const rows = [];
   let clean = true;
+  // Stopping `docker run` may leave the container going, still able to write to the sandbox while
+  // Felix changes files there from the host. So nothing is changed after a step that timed out, and
+  // planted bugs, which make time-outs likely, are not planted under docker at all.
+  const docker = rest.isolation.mode === 'docker';
+  const timedOut = docker && earlier.some((r) => r.timedOut);
+  ctx.more = Boolean(plans.planted && !plans.planted.skip && !docker);
   for (const [plan, name, start] of [
     [plans.old, oldTests.NAME, oldTests.runOldTests],
     [plans.planted, plantedBugs.NAME, plantedBugs.runPlantedBugs],
   ]) {
     if (!plan) continue;
     if (plan.skip) { rows.push(row(name, 'skip', plan.skip)); continue; }
+    if (timedOut) {
+      rows.push(row(name, 'skip', 'did not run: an earlier step timed out under docker and may still be running, so it is not safe to change files'));
+      continue;
+    }
+    if (docker && start === plantedBugs.runPlantedBugs) {
+      rows.push(row(name, 'skip', 'did not run: Felix does not plant bugs under docker isolation, where a test that never ends could still be running while files are changed'));
+      continue;
+    }
     // Files left behind by the check before would be tested as if the pull request wrote them.
     if (!clean) { rows.push(row(name, 'skip', 'did not run: files the last check changed could not be put back')); continue; }
     try {

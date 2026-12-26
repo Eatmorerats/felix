@@ -862,23 +862,33 @@ downgrade to a labeled `skip` with a reason — never a false `cov=0` alarm. v1 
 
 Felix runs the tests a pull request ships. So a change that breaks something, and also edits,
 deletes or switches off the test that would have caught it, comes out green. When a PR touches
-existing test files, their helpers, fixtures or snapshots, or the command that runs the tests,
+existing test files, their helpers, mocks, fixtures or snapshots, or the command that runs the tests,
 Felix also runs the tests **as they were on the base branch** against the new code and adds an
 `old tests` row.
 
 If the old tests fail, that is **right when the behaviour was meant to change and a warning sign
 when it was not**. No program can tell those apart, so the row asks a person and never changes the
 verdict. On by default. It costs one more test run, and only on those PRs: any other PR gets no row.
+When the old tests fail, Felix runs the PR's own tests once more. If those fail too, the suite simply
+cannot run twice in one folder, and the row says it cannot tell instead of warning.
+
+A pass says only that the test command still succeeds with the old files put back. A command that does
+no more than compile will pass whatever the tests say. Which files are tests, and the old command, are
+read from the base branch. If `commands.preTest` is set, it runs again on the old files.
 
 What it does not do:
 
-- If the suite takes over 30 seconds, only the edited test files are run, one at a time (up to 10).
-  If there are none to run, the row says it did not run.
-- It cannot see tests switched off somewhere else, such as in `vitest.config.js`, `pytest.ini` or a
-  script that the test script calls.
+- If the suite takes over 30 seconds, only the edited test files are run, one at a time (up to 10),
+  unless the test command itself changed. If any had to be left out, the row is never a pass.
+- It all has to fit in three times the test time limit, and never more than 10 minutes. Running out is
+  "no answer".
+- It does not put back test-runner settings such as `vitest.config.js` or `pytest.ini`. When a PR edits
+  them, the row says Felix cannot check that. It cannot see tests switched off in a script that the
+  test script calls.
 - Moving or renaming source files, or switching test runner, breaks the old tests honestly, so expect
-  the warning there.
-- A suite that cannot run twice in the same folder will fail here through no fault of the change.
+  the warning there. When source files moved, the warning says that can be the reason.
+- With `isolation.mode: "docker"`, it does not run once any earlier step has timed out, because the
+  container may still be running.
 
 ```json
 "oldTests": { "enabled": false }
@@ -891,6 +901,10 @@ a small mistake on purpose in a line the PR added (a plus for a minus, `<` for `
 changed), runs the tests, and puts the line back. The `planted bugs` row says how many the tests
 noticed and which lines were missed. It fails, advisory only, when they noticed fewer than half.
 
+It also runs the unchanged tests once before and once after. A suite that cannot run twice in one
+folder, or a planted bug that leaves a mess behind, would make every bug look noticed, so then the
+check says it cannot tell.
+
 It plants up to `maxBugs` (8 by default, 30 at most) in JavaScript, TypeScript and Python files and
 stops after `budgetMs`, so it can add **up to 2 minutes**. The same commit always gets the same bugs.
 
@@ -901,12 +915,16 @@ What it does not do:
 - If the suite takes over 30 seconds, only the test files the PR touches are run.
 - If the tests run a compiled copy that `commands.test` does not rebuild, a bug planted in the source
   never reaches them and every one is reported as missed. Leave it off there.
-- If the suite cannot run twice in the same folder, every planted bug looks noticed. Leave it off there too.
+- It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
+  Felix changes files.
 - Some planted bugs change nothing that matters. One miss is a hint to look, not a fault.
 
 ```json
 "plantedBugs": { "enabled": true, "maxBugs": 8, "budgetMs": 120000 }
 ```
+
+The AI judge is never shown a pass from either of these two checks. They run after the PR's own code
+has, so a pass could have been forged. It does see a fail or a skip.
 
 ### Secrets scanning
 
