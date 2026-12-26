@@ -58,13 +58,16 @@ async function removeFolder(dir) {
  * @param {string} o.dir       the worktree. Fine if it does not exist.
  * @param {string} o.repoPath  the repo it belongs to
  * @param {object} o.env       a clean env: git may run the repo's hooks
- * @throws when the folder could not be deleted. Git is then NOT asked to finish the job.
+ * @throws when the folder could not be deleted, in which case git is NOT asked to finish the job,
+ *         or when it is back again afterwards.
  */
 async function removeWorktree({ dir, repoPath, env, run: runFn = run }) {
   await removeFolder(dir);
   // No --force. Git forgets a missing worktree without it, and refuses if something left running
   // has just put the folder back, instead of deleting through whatever is in it.
   await runFn(`git worktree remove "${dir}" || true`, { cwd: repoPath, env, timeoutMs: 60000 });
+  // What git says is not checked, since it also complains about a folder it never knew. This is.
+  if (await isFolder(dir)) throw new Error(`something still running put ${dir} back`);
 }
 
 module.exports = { removeWorktree };

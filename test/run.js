@@ -6678,6 +6678,15 @@ atest('CLEANUP — a link out of the sandbox is removed, and the folder behind i
     assert.strictEqual(fx.worktrees(), 1, 'git has forgotten it too');
   } finally { fs.rmSync(fx.d, { recursive: true, force: true }); }
 });
+atest('CLEANUP — a folder that comes back while it is being cleared is reported, not deleted through', async () => {
+  const fx = cleanupFixture();
+  const dir = path.join(fx.d, 'box');
+  try {
+    fx.plant(dir);
+    await assert.rejects(removeWorktree({ dir, repoPath: fx.repo, env: {}, run: async () => { fx.plant(dir); } }), /put .* back/);
+    assert.strictEqual(fx.kept(), 2);
+  } finally { fs.rmSync(fx.d, { recursive: true, force: true }); }
+});
 atest('CLEANUP — git is never asked to finish a delete that failed', async () => {
   const calls = [];
   const real = fs.promises.rm;
