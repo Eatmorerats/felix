@@ -17,6 +17,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
     paths-ignore: ['**/*.md', 'docs/**', '**/*.txt']
+  # Every merge into a base branch can make an earlier Felix run out of date. List every branch
+  # your PRs target; the base-sentinel job below handles these pushes.
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -25,12 +29,12 @@ permissions:
   checks: write
 
 concurrency:
-  group: felix-${{ github.event.pull_request.number }}
+  group: felix-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   felix:
-    if: github.event.pull_request.draft == false
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     # Advisory by default. To enforce: set "gating": { "enabled": true } in
     # felix.config.json and mark the "Felix verdict" check Required.
@@ -50,3 +54,18 @@ jobs:
           # Optional verdict/calibration log:
           supabase-url: ${{ secrets.SUPABASE_URL }}
           supabase-service-role-key: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+  # Fails the "Felix base" check on open PRs tested against an older tip of the pushed branch.
+  # No checkout, no install, no judge. To enforce, mark "Felix base" Required as well.
+  # Needs a Felix release that has `mode: base-sentinel`.
+  base-sentinel:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    steps:
+      - uses: Eatmorerats/felix@v1   # pin a tag — @main changes under you
+        with:
+          mode: base-sentinel

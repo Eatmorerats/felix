@@ -199,6 +199,8 @@ const JUDGE_ABSENT = {
   attempts_exhausted: 'this pull request used all of its AI judge attempts',
   spec_too_large: 'the criteria are too large to grade',
   install_failed: 'the install failed, so nothing could be graded',
+  base_conflict: 'it conflicts with the base branch, so nothing could be graded',
+  base_unavailable: 'the base branch could not be merged in, so nothing could be graded',
 };
 
 function hasRealSpec(spec) {
@@ -253,7 +255,8 @@ function buildSummary({ verdict, cause, spec, tier1, tier3 } = {}) {
       notChecked.push('whether the change does what it should: no acceptance criteria were written');
     }
   }
-  if (!rows.some((c) => c && (c.kind === 'page' || c.kind === 'flow'))) {
+  // Silent when the base could not be merged: nothing ran, which says nothing about the config.
+  if (!String(cause).startsWith('base_') && !rows.some((c) => c && (c.kind === 'page' || c.kind === 'flow'))) {
     notChecked.push('no page was opened in a browser (browser checks are not turned on for this project)');
   }
 

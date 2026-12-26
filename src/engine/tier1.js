@@ -9,9 +9,13 @@
  * informational. Outputs are tailed and handed to the judge + the comment.
  */
 
+const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
+const { buildCleanEnv } = require('./util/env');
+const { resolveWorkdir } = require('./config');
 const { wrapCommand, resolveIsolation } = require('./isolation');
 const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
@@ -135,16 +139,32 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
  * `hard` gates the verdict by default; pass hard:false to run it as an ADVISORY backstop when
  * an authoritative external scanner (secrets.externalScan) is configured as the real gate.
  */
-function scanSecrets({ cwd, files, secretsCfg, hard = true }) {
+/**
+ * A reader for the files of one commit, straight from git's object store. No shell, so a file
+ * name is only ever a file name. An unreadable COMMIT throws: every file would be skipped and
+ * the scan would report clean.
+ */
+function blobReader(repoPath, sha) {
+  const git = (args) => execFileSync('git', args, {
+    cwd: repoPath, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 128 * 1024 * 1024,
+  });
+  git(['cat-file', '-e', `${sha}^{commit}`]);
+  return (filename) => git(['cat-file', 'blob', `${sha}:${filename}`]).toString('utf8');
+}
+
+function scanSecrets({ cwd, files, secretsCfg, hard = true, head }) {
   const fs = require('fs');
   const allow = (secretsCfg.allowFiles || []).map((g) => picomatch(g));
   const findings = [];
+  // `head` = { repoPath, sha }: read what the PR committed instead of the files on disk.
+  const read = head
+    ? blobReader(head.repoPath, head.sha)
+    : (filename) => fs.readFileSync(path.join(cwd, filename), 'utf8');
   for (const f of files) {
     if (f.status === 'removed') continue;
     if (allow.some((m) => m(f.filename))) continue;
-    const abs = path.join(cwd, f.filename);
     let text;
-    try { text = fs.readFileSync(abs, 'utf8'); } catch { continue; }
+    try { text = read(f.filename); } catch { continue; }
 
     // Vendor shapes: any match is high-signal, flag it.
     for (const p of STRONG_PATTERNS) {
@@ -186,7 +206,110 @@ function changedTestFiles(files, config) {
     .map((f) => f.filename);
 }
 
-async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll }) {
+/**
+ * Where the base branch moved files to: old path -> new path between the PR head and HEAD (the
+ * merge). Null when that cannot be read.
+ */
+function renamesSince(repoRoot, headSha) {
+  const moved = new Map();
+  try {
+    const out = execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'diff', '-M', '--name-status', '-z', headSha, 'HEAD'], {
+      cwd: repoRoot, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024,
+    }).toString('utf8').split('\0');
+    // -z: status, path, and for a rename or copy a second path.
+    for (let i = 0; i + 1 < out.length;) {
+      const two = /^[RC]/.test(out[i]);
+      if (out[i].startsWith('R')) moved.set(out[i + 1], out[i + 2]);
+      i += two ? 3 : 2;
+    }
+  } catch (e) {
+    logger.warn(`could not list renames since the PR head: ${e.message}`);
+    return null;
+  }
+  return moved;
+}
+
+/**
+ * Why the scan cannot be trusted because of where the merge put the PR's files, or ''. A file the
+ * base moved may now sit where today's scanner rules do not look, and the head tree has only the
+ * old rules, so neither scan settles it. Anything unknowable counts as moved.
+ */
+function relocationProblem(repoRoot, headSha, files) {
+  const update = "secrets can't be checked under today's rules at the PR's paths — update the branch from the base and re-run";
+  const moved = renamesSince(repoRoot, headSha);
+  let tree;
+  try {
+    tree = new Set(execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'ls-tree', '-r', '--name-only', '-z', 'HEAD'], {
+      cwd: repoRoot, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024,
+    }).toString('utf8').split('\0'));
+  } catch (e) {
+    logger.warn(`could not list the merged tree: ${e.message}`);
+  }
+  if (!moved || !tree) return `could not tell whether the base moved files this PR changed; ${update}`;
+  const gone = files
+    .filter((f) => f.status !== 'removed' && (moved.has(f.filename) || !tree.has(f.filename)))
+    .map((f) => `${f.filename} -> ${moved.get(f.filename) || 'not in the merged tree'}`);
+  if (!gone.length) return '';
+  const more = gone.length > 5 ? `, and ${gone.length - 5} more` : '';
+  return `the base moved files this PR changed (${gone.slice(0, 5).join(', ')}${more}); ${update}`;
+}
+
+/**
+ * Run the adopter's external scanner against the PR head as committed, in a throwaway worktree
+ * of the head alone. No hooks, no credentials. Failing to build it fails the scan: this is the
+ * gate, so it cannot be skipped quietly.
+ */
+async function externalScanAtHead(check, { repoPath, sha, workdir }) {
+  const dir = path.join(repoPath, '.felix-worktrees', `scan-${String(sha).slice(0, 8)}`);
+  const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd: repoPath, env: buildCleanEnv(), stdio: 'pipe',
+  });
+  const remove = () => {
+    try { git('worktree', 'remove', '--force', dir); } catch { /* none to remove */ }
+  };
+  try {
+    remove();
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    git('worktree', 'add', '--detach', '--force', dir, sha);
+    return await runCheck({ ...check, cwd: resolveWorkdir(dir, workdir) });
+  } catch (e) {
+    return {
+      name: check.name, tier: 1, status: 'fail', hard: check.hard,
+      detail: `could not scan the PR head: ${e.message}`, output: '',
+    };
+  } finally {
+    remove();
+  }
+}
+
+/**
+ * In CI, scan BOTH trees and fail if either does. Each sees something the other cannot: the
+ * merged tree has the rules and allowlists the base has added since this branch was cut, and
+ * the head has the PR's files where the PR put them, before the base could move one into a
+ * folder the scanner skips.
+ */
+async function externalScanBoth(check, head, { repoRoot, files }) {
+  // Asked before either scan runs, since a scanner can execute files from the tree it is in.
+  const relocated = relocationProblem(repoRoot, head.sha, files);
+  const merged = await runCheck(check);
+  const atHead = await externalScanAtHead(check, head);
+  const failed = [];
+  if (merged.status !== 'pass') failed.push(`merged tree: ${merged.detail}`);
+  if (atHead.status !== 'pass') {
+    // A scanner or rules file that exists only on the base fails here too, and looks the same.
+    failed.push(`PR-head tree: ${atHead.detail} (if the scanner or its rules are newer than this branch, `
+      + 'update the branch from the base)');
+  }
+  return {
+    ...merged,
+    status: failed.length || relocated ? 'fail' : 'pass',
+    detail: [failed.length ? `failed in the ${failed.join('; and in the ')}` : '', relocated].filter(Boolean).join('; ')
+      || 'passed in the merged and PR-head trees',
+    output: `[merged tree]\n${tail(merged.output, 1900)}\n[PR-head tree]\n${tail(atHead.output, 1900)}`,
+  };
+}
+
+async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
   const isolation = resolveIsolation(config);
@@ -217,9 +340,10 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   // ── Secrets FIRST, before a single line of PR code runs. ───────────────────────────────
-  // The sandbox worktree at this point IS the head commit, byte for byte — `git worktree
-  // add --detach <headSha>` just wrote it and nothing since has executed. Every later step
-  // (install, build, test, lint…) runs the PR's own scripts, and any of them can rewrite the
+  // Nothing from the PR has executed yet. In CI the worktree is the head MERGED with the base,
+  // so `secretsAtHead` reads the head commit's blobs instead: a file the base renamed would
+  // otherwise be missing at its PR path and skipped. Pre-flight's worktree is its head as is.
+  // Every later step (install, build, test, lint…) runs the PR's own scripts, and any of them can rewrite the
   // file the scan is about to read. Gathering this evidence last meant a PR could plant a
   // real key and `sed` it away in its own postinstall.
   //
@@ -229,17 +353,38 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   // that configuration was never sound. Note the external scan already ran with network
   // 'deny', so a fetch-on-demand `npx <scanner>` never worked in docker mode either.
   const secretsCfg = config.secrets || {};
+  const head = secretsAtHead ? { repoPath, sha: headSha } : undefined;
   const externalScan = (secretsCfg.externalScan || '').trim();
   if (externalScan) {
-    results.push(await runCheck({
+    const check = {
       name: 'secrets scan (external)', hard: true, cmd: externalScan, cwd, env,
       timeoutMs: t.testMs || 600000, isolation, network: 'deny',
-    }));
+    };
+    results.push(head
+      ? await externalScanBoth(check, { ...head, workdir: config.workdir }, { repoRoot: scanRoot, files: filesAll || files })
+      : await runCheck(check));
     // Felix defers rather than double-gating (R4) — the external scanner is the gate.
-    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false }));
+    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));
   } else {
-    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg }));
+    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, head }));
   }
+
+  // Where each targeted test file is in THIS tree: the newer base may have renamed it, and the
+  // API still names it by its PR path. Resolved now, before any PR code can touch the repo.
+  const changed = changedTestFiles(files, config).slice(0, 10);
+  // "Is it there" is asked of the committed tree, not the disk: a tracked symlink whose target
+  // install or preTest generates does not exist on disk yet.
+  const inTree = (file) => {
+    try {
+      return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'ls-tree', '--name-only', '-z', 'HEAD', '--', file], {
+        cwd: scanRoot, env: buildCleanEnv(), stdio: ['ignore', 'pipe', 'ignore'],
+      }).length > 0;
+    } catch {
+      return true; // no tree to ask (not a repo): run it, as before
+    }
+  };
+  const moved = changed.every(inTree) ? new Map() : renamesSince(scanRoot, headSha) || new Map();
+  const targets = changed.map((file) => ({ file, at: inTree(file) ? file : moved.get(file) }));
 
   // Install is the only step allowed network access (to fetch dependencies).
   const install = await runCheck({
@@ -327,12 +472,18 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   // Targeted re-run of changed test files (soft, fast signal).
-  const changed = changedTestFiles(files, config);
-  if (changed.length && c.testOne && c.testOne.trim()) {
-    for (const file of changed.slice(0, 10)) {
+  if (targets.length && c.testOne && c.testOne.trim()) {
+    for (const { file, at } of targets) {
+      if (!at) {
+        results.push({
+          name: `testOne: ${file}`, tier: 1, status: 'skip', hard: false,
+          detail: 'not run: the file is not in the merged tree and no new path for it was found', output: '',
+        });
+        continue;
+      }
       results.push(await runCheck({
         name: `testOne: ${file}`, hard: false,
-        cmd: subst(c.testOne, file), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
+        cmd: subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
       }));
     }
   }

@@ -17,7 +17,8 @@ const { buildSpec, linkedIssueNumbers, criteriaCapChars } = require('./spec');
 const { promptBudgetTokens } = require('./budget');
 const { PROVIDERS } = require('./providers');
 const { createSandbox } = require('./sandbox');
-const { runTier1 } = require('./tier1');
+const { publishBaseCheck } = require('./base-sentinel');
+const tier1Engine = require('./tier1');
 const { resolveIsolation, assertJailCoherent, preflightDocker } = require('./isolation');
 const { buildDrivePlan } = require('./drive');
 const { run: execRun } = require('./util/exec');
@@ -165,12 +166,14 @@ async function publishRefusal({ gh, owner, repo, headSha, reason, post, dryRun, 
  * @param {boolean} [opts.dryRun] compute + print, never comment (default true)
  * @param {boolean} [opts.post]   post/update the PR comment
  * @param {object} [opts.env]     environment (default process.env)
+ * @param {object} [opts.deps]    test seam: { runTier1 }
  */
 async function run(opts) {
   const env = opts.env || process.env;
   const dryRun = opts.dryRun !== undefined ? opts.dryRun : env.FELIX_DRY_RUN !== 'false';
   const post = opts.post !== undefined ? opts.post : env.FELIX_POST_COMMENT === 'true';
   const repoPath = path.resolve(opts.repoPath || process.cwd());
+  const runTier1 = (opts.deps && opts.deps.runTier1) || tier1Engine.runTier1;
   const started = Date.now();
 
   const { owner, repo, number } = parseTarget(opts.target);
@@ -190,6 +193,22 @@ async function run(opts) {
 
   const fetchBaseConfig = baseConfigFetcher(gh, owner, repo, { baseSha: pr.base.sha, baseRef: pr.base.ref });
 
+  // The base tip as it is now. Null when the API will not say, which is never a reason to crash.
+  const liveBaseSha = async () => {
+    try {
+      return await gh.getBranchSha(owner, repo, pr.base.ref);
+    } catch (e) {
+      logger.warn(`could not read the tip of ${pr.base.ref}: ${e.message}`);
+      return null;
+    }
+  };
+  const baseCheck = { gh, owner, repo, headSha, baseRef: pr.base.ref, post, dryRun, env };
+  // Every exit that tests nothing still says so on "Felix base", so a Required check is not
+  // left pending and an earlier "Tested against" does not stand for a run that tested nothing.
+  const notTested = async (reason, outcome = 'skipped') => publishBaseCheck({
+    ...baseCheck, outcome, reason, testedBaseSha: await liveBaseSha(),
+  });
+
   // Trigger gate: drafts are deferred; forks can't reach the judge secret.
   const gate = triggerGate(pr);
   if (gate.draft) {
@@ -201,8 +220,10 @@ async function run(opts) {
     try {
       draftGating = resolveGating((await loadConfig({ repoPath, fetchBaseConfig })).config);
     } catch (_) { /* keep defaults */ }
-    return finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource: null, detected: false, env,
+    const skipped = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource: null, detected: false, env,
       verdictObj: compose({ trigger: gate }), spec: null, tier1: [], tier3: null, gating: draftGating, labels });
+    await notTested('draft pull request');
+    return skipped;
   }
   if (gate.fork) logger.info('fork PR — Tier 3 judge will be skipped (secret unavailable on forks)');
 
@@ -237,8 +258,10 @@ async function run(opts) {
 
   if (triage.skipped) {
     logger.info('only non-behavioral files changed → SKIPPED');
-    return finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
+    const skipped = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
       verdictObj: compose({ triage }), spec: null, tier1: [], tier3: null, gating, labels });
+    await notTested('only non-behavioral files changed');
+    return skipped;
   }
 
   // (4) Spec.
@@ -296,6 +319,7 @@ async function run(opts) {
   });
   if (refusal.refuse) {
     await publishRefusal({ gh, owner, repo, headSha, reason: refusal.reason, post, dryRun, env });
+    await notTested('verdict store unavailable', 'refused');
     throw new Error(refusal.reason);
   }
   if (!prior.available) {
@@ -320,6 +344,8 @@ async function run(opts) {
   let tier1 = [];
   let installFailed = false;
   let tier3 = null;
+  // Set when the head could not be merged with the base tip. Nothing from the PR runs then.
+  let baseProblem = null;
   // Why the judge did/didn't produce a result — surfaced in the verdict so a
   // null tier3 is diagnosable ("key not set" vs "the OpenAI call failed").
   const judgeStatus = { configured: Boolean(env.OPENAI_API_KEY), error: null, attempted: false, fork: gate.fork };
@@ -333,7 +359,11 @@ async function run(opts) {
   armModuleLock();
 
   try {
-    sandbox = await createSandbox({ repoPath, headSha, prNumber: number });
+    sandbox = await createSandbox({
+      repoPath, headSha, prNumber: number, baseRef: pr.base.ref,
+      baseSha: await liveBaseSha(), token: env.GITHUB_TOKEN,
+    });
+    logger.info(`testing against ${pr.base.ref} @${sandbox.testedBaseSha.slice(0, 7)}${sandbox.baseAhead ? ' (merged in)' : ' (already in the PR)'}`);
     // Resolved, not joined: workdir is base-sourced now, but the sandbox is a worktree of PR
     // content, so the directory it names can be a symlink the PR planted. Throws on escape —
     // which lands in the finally below, tearing the sandbox down before anything ran.
@@ -350,6 +380,7 @@ async function run(opts) {
     const t1 = await runTier1({
       cwd, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config, files: triage.behavioral,
       repoPath, baseSha: pr.base.sha, headSha, filesAll: files,
+      secretsAtHead: true,
     });
     tier1 = t1.results;
     installFailed = t1.installFailed;
@@ -385,19 +416,58 @@ async function run(opts) {
     } else {
       createJudge(env); // still enforce the cross-family guard even when skipping
     }
+  } catch (e) {
+    if (!e.baseProblem) throw e;
+    logger.warn(e.message);
+    baseProblem = { cause: e.baseProblem, message: e.message, testedBaseSha: e.testedBaseSha };
+    createJudge(env); // the guard holds on this path too
   } finally {
     if (sandbox) await sandbox.teardown();
   }
 
   // (8) Verdict.
   logger.step(8, 'composing verdict');
-  const verdictObj = compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger: gate, specDrift, attempts });
+  const verdictObj = compose({ triage, spec, tier1, tier3, installFailed, judgeStatus, trigger: gate, specDrift, attempts, baseProblem });
 
-  return finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
+  const result = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
     verdictObj, spec, tier1, tier3, diff, gating, labels, judgeStatus,
     // `attempted` is folded in so the comment can say "run k of N" counting THIS run, without
     // re-deriving from a judgeStatus the renderer would otherwise have to interpret.
     freezeState: { pinned, drift: specDrift, attempts, available: prior.available, attempted: judgeStatus.attempted } });
+
+  // The "Felix base" check: what this run was tested against. After finalize, so it is never
+  // published for a run that died part-way, and finalize's log-before-check order is untouched.
+  if (sandbox) {
+    // A run takes minutes and the base can move under it, so a pass is never written until the
+    // tip has been read AFTER the tested SHA is on the PR: a push before that read is caught
+    // here, and one after it finds a check for the sentinel to expire. If a later write fails,
+    // the check stays in_progress, which is not a pass. This matters because the example
+    // workflow sets continue-on-error, so a thrown error alone blocks nothing.
+    const tested = sandbox.testedBaseSha;
+    const check = { ...baseCheck, testedBaseSha: tested };
+    const announced = await publishBaseCheck({ ...check, outcome: 'checking' });
+    const now = await liveBaseSha();
+    // No answer is not a pass: without the tip, "still current" cannot be claimed. A write
+    // only has to land when there is a pending check to settle; a fork's read-only token
+    // publishes nothing and must not crash the run.
+    const outcome = !now ? 'unavailable' : now !== tested ? 'moved' : 'tested';
+    const written = await publishBaseCheck({ ...check, outcome, movedTo: now, mustPublish: announced });
+    if (written && outcome === 'tested') {
+      // Once more: the sentinel may have expired the pending check just before the pass
+      // overwrote it.
+      const after = await liveBaseSha();
+      if (after !== tested) {
+        await publishBaseCheck({ ...check, outcome: after ? 'moved' : 'unavailable', movedTo: after, mustPublish: true });
+      }
+    }
+  } else if (baseProblem) {
+    await publishBaseCheck({
+      ...baseCheck,
+      outcome: baseProblem.cause === 'base_conflict' ? 'conflict' : 'unavailable',
+      testedBaseSha: baseProblem.testedBaseSha,
+    });
+  }
+  return result;
 }
 
 async function finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env, verdictObj, spec, tier1, tier3, gating, labels, judgeStatus, freezeState }) {
