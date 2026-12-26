@@ -1064,7 +1064,7 @@ environment does not touch that — it needs a workflow change.
 ## Tests
 
 ```bash
-npm test        # the offline unit tests + 23 golden judge cases, no network
+npm test        # the offline unit tests, in 4 groups at once, + 23 golden judge cases, no network
 npm run test:crap   # end-to-end: real c8 + escomplex prove the CRAP criteria
 npm run test:live   # end-to-end: drives a real browser against a real app (needs `npm run browser:install`)
 npm run test:jail   # end-to-end: a real npm install inside a real container (needs docker)
