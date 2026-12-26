@@ -24,6 +24,7 @@ const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
 const { runDepsCheck } = require('./deps');
 const { logger } = require('./util/logger');
+const { removeWorktree } = require('./util/worktree');
 
 // Vendor-specific, high-signal secret shapes. A match here has a distinctive prefix
 // that essentially never occurs in prose or fixtures, so flag it unconditionally.
@@ -271,11 +272,9 @@ async function externalScanAtHead(check, { repoPath, sha, workdir }) {
   const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
     cwd: repoPath, env: buildCleanEnv(), stdio: 'pipe',
   });
-  const remove = () => {
-    try { git('worktree', 'remove', '--force', dir); } catch { /* none to remove */ }
-  };
+  const remove = () => removeWorktree({ dir, repoPath, env: buildCleanEnv() });
   try {
-    remove();
+    await remove();
     fs.mkdirSync(path.dirname(dir), { recursive: true });
     git('worktree', 'add', '--detach', '--force', dir, sha);
     return await runCheck({ ...check, cwd: resolveWorkdir(dir, workdir) });
@@ -285,7 +284,7 @@ async function externalScanAtHead(check, { repoPath, sha, workdir }) {
       detail: `could not scan the PR head: ${e.message}`, output: '',
     };
   } finally {
-    remove();
+    try { await remove(); } catch (e) { logger.warn(`scan worktree teardown: ${e.message}`); }
   }
 }
 
