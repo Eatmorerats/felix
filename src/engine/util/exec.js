@@ -6,7 +6,8 @@
  * truncated to keep memory + downstream token budgets sane.
  */
 
-const { spawn } = require('child_process');
+const path = require('path');
+const { spawn, execFile } = require('child_process');
 const { StringDecoder } = require('string_decoder');
 
 const MAX_CAPTURE = 200 * 1024; // 200 KB per stream, then truncate
@@ -104,13 +105,30 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
       return watcher;
     }) : [];
 
+    let grace;
+    // Stop listening. Something that outlived the kill can hold our pipes open, and then 'close'
+    // never comes and Felix would wait for as long as it lives.
+    const letGo = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      finish(child.exitCode, child.signalCode);
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
+      grace = setTimeout(letGo, 5000);
       try {
         if (process.platform !== 'win32' && child.pid) {
           process.kill(-child.pid, 'SIGKILL');
+        } else if (child.exitCode !== null || child.signalCode !== null) {
+          // The shell is gone, so its number may by now belong to somebody else's program. Do not aim
+          // at it. What is left is a program the shell started, which there is no safe way to find.
+          letGo();
         } else {
-          child.kill('SIGKILL');
+          // Windows has no process groups. Killing only the shell leaves the program it started
+          // running and holding our pipes, so 'close' never comes and Felix waits for ever.
+          const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+          execFile(taskkill, ['/pid', String(child.pid), '/T', '/F'], () => child.kill('SIGKILL'));
         }
       } catch (_) {
         /* already gone */
@@ -121,6 +139,7 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
       for (const watcher of watchers) watcher.end();
       const combined = (stdout + (stderr ? `\n${stderr}` : '')).trim();
       resolve({

@@ -40,8 +40,9 @@ const NAMES = [
   // jest: "  ● net pay › never goes below zero"
   { re: /^● (?!Console$|Validation |Deprecation )(.+)$/, file: (m, last) => last, make: (m) => ({ name: m[1] }) },
   // pytest: "FAILED tests/test_pay.py::TestPay::test_net - assert 3700 == 3800". Which side is the
-  // answer is up to whoever wrote the test, so the comparison is quoted as it stands.
-  { re: /^FAILED (\S+?\.py)::(.+?)(?: - (.+))?$/, file: (m) => m[1], make: (m) => ({ name: m[2].replace(/::/g, ' › '), ...(m[3] ? { why: m[3] } : {}) }) },
+  // answer is up to whoever wrote the test, so the comparison is quoted as it stands. The square brackets
+  // of a test run with several inputs belong to its name, and can hold " - " themselves.
+  { re: /^FAILED (\S+?\.py)::(?:([^[]+?(?:\[(?:[^[\]]|\[[^[\]]*\])*\]|\[.*?\])?)|(.+?))(?: - (.+))?$/, file: (m) => m[1], make: (m) => ({ name: (m[2] || m[3]).replace(/::/g, ' › ').replace(/\[(.*)\]$/, ' ($1)'), ...(m[4] ? { why: m[4] } : {}) }) },
   // node:test: "✖ never goes below zero (2.2ms)", once as it runs and again in the list at the end.
   // As it runs a group looks the same as a test, so only the list counts, where each is one test.
   { re: /^✖ (.+) \(\d[\d.]*ms\)$/, inNodeList: true, file: (m, last, place) => place, make: (m) => ({ name: m[1] }) },
@@ -53,7 +54,9 @@ const NAMES = [
 // ── A line that says why ─────────────────────────────────────────────────────────────────────
 const ERROR = /^(?:\w*Error|AssertionError)(?: \[\w+\])?: (.+)$/;
 const JEST_SIDE = /^(Expected|Received): +(\S.*)$/;
-const NOT_SAME = re(`^(${VALUE}) !== (${VALUE})$`); // node's assert: actual !== expected
+// Node's assert prints its first argument, then its second. Many people write the expected one first, so
+// which is the answer is anybody's guess.
+const NOT_SAME = re(`^(${VALUE}) !== (${VALUE})$`);
 const PAIRS = [
   re(`expected (${VALUE}) to (?:be|equal|deeply equal|strictly equal|loosely equal) (${VALUE})(?: //.*)?$`),
   re(`expected (${VALUE}) to be close to (${VALUE}),? `),
@@ -114,7 +117,7 @@ function readStream(lines, found, stream) {
     const differ = text.match(NOT_SAME);
     const error = text.match(ERROR);
     let said = null;
-    if (differ) said = { got: differ[1], wanted: differ[2] };
+    if (differ) said = { compared: [differ[1], differ[2]] };
     else if (error) said = reason(error[1]);
     else if (sides.Expected && sides.Received) {
       // "Expected: < 5" is a rule and not an answer, so it stays in jest's own words.
@@ -124,15 +127,15 @@ function readStream(lines, found, stream) {
     }
     if (!said) continue;
     for (const test of open) {
-      if (test.got !== undefined) continue;
+      if (test.got !== undefined || test.compared) continue;
       // Node says "Expected values to be strictly equal:" and gives the values two lines on.
-      if (said.got !== undefined) { delete test.why; Object.assign(test, said); } else if (!test.why) test.why = said.why;
+      if (said.got !== undefined || said.compared) { delete test.why; Object.assign(test, said); } else if (!test.why) test.why = said.why;
     }
   }
 }
 
 /**
- * { total, list: [{ name, got, wanted, why }] }, or null when no line names a test. `atLeast` is
+ * { total, list: [{ name, got, wanted, compared, why }] }, or null when no line names a test. `atLeast` is
  * there when a stream had more lines than were kept, so the total could be short.
  * @param {{at:number, text:string}[][]} streams  the kept lines of each stream, with line numbers.
  *        A stream that was cut off ends in { cut: true }.
@@ -161,6 +164,7 @@ function failureLines(failures, { old = false } = {}) {
       const [got, wanted] = [show(t.got, WHY_CHARS), show(t.wanted, WHY_CHARS)];
       return old ? `${name}: was ${wanted}, now ${got}` : `${name}: now ${got}, the test expects ${wanted}`;
     }
+    if (t.compared) return `${name}: the two values compared were ${t.compared.map((v) => show(v, WHY_CHARS)).join(' and ')}`;
     return t.why ? `${name}: ${show(t.why, WHY_CHARS)}` : name;
   });
   const more = failures.total - lines.length;

@@ -20,9 +20,11 @@ const { isFailureLine, readFailures } = require('./failed-tests');
 const { buildCleanEnv } = require('./util/env');
 const { resolveWorkdir } = require('./config');
 const { wrapCommand, resolveIsolation } = require('./isolation');
+const { oneFile } = require('./rerun');
 const { buildDrivePlan, driveApp, completeDriveRows } = require('./drive');
 const { runCrapCheck } = require('./crap');
 const { runDepsCheck } = require('./deps');
+const { planReruns, runReruns } = require('./after-tests');
 const { logger } = require('./util/logger');
 const { removeWorktree } = require('./util/worktree');
 
@@ -137,6 +139,8 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
     hard,
     detail,
     output: tail(r.combined, 4000),
+    // Under docker the container may still be running, and later steps need to know (after-tests.js).
+    ...(r.timedOut ? { timedOut: true } : {}),
     ...(counted && !r.timedOut ? { tests: parseTestCount(r.keptLines) } : {}),
     ...(counted && !exited ? { failures: readFailures(r.failureLines) } : {}),
   };
@@ -308,6 +312,7 @@ async function externalScanBoth(check, head, { repoRoot, files }) {
   }
   return {
     ...merged,
+    ...(atHead.timedOut ? { timedOut: true } : {}),
     status: failed.length || relocated ? 'fail' : 'pass',
     detail: [failed.length ? `failed in the ${failed.join('; and in the ')}` : '', relocated].filter(Boolean).join('; ')
       || 'passed in the merged and PR-head trees',
@@ -315,7 +320,7 @@ async function externalScanBoth(check, head, { repoRoot, files }) {
   };
 }
 
-async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false, clock = createClock() }) {
+async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false, oldSha, fastMs, clock = createClock() }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
   // A step with no command did not run, so it is not timed as if it had.
@@ -346,6 +351,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   if (isolation.mode === 'docker') {
     logger.info(`isolation: docker (${isolation.image}, net-deny except install)`);
   }
+
+  // Read from git now, while nothing from the PR has run; used at the very end.
+  const reruns = planReruns({ root: scanRoot, oldSha, headSha, config, files });
 
   // ── Secrets FIRST, before a single line of PR code runs. ───────────────────────────────
   // Nothing from the PR has executed yet. In CI the worktree is the head MERGED with the base,
@@ -431,7 +439,9 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
     expect: smokeExpect,
   })));
 
+  const testStarted = Date.now();
   const testResult = await timed(LABELS.test, c.test, () => runCheck({ name: 'test', hard: true, cmd: c.test, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' }));
+  const testMs = Date.now() - testStarted;
   results.push(testResult);
 
   // CRAP (opt-in, soft): flag changed functions that are complex AND under-tested.
@@ -482,6 +492,7 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   // Targeted re-run of changed test files (soft, fast signal).
+  const targeted = new Map(); // where the file is now -> how its own re-run went
   if (targets.length && c.testOne && c.testOne.trim()) {
     for (const { file, at } of targets) {
       if (!at) {
@@ -491,11 +502,22 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
         });
         continue;
       }
-      results.push(await clock.time(LABELS.testOne, () => runCheck({
+      const started = Date.now();
+      const one = await clock.time(LABELS.testOne, () => runCheck({
         name: `testOne: ${file}`, hard: false,
-        cmd: subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
-      })));
+        cmd: oneFile(c.testOne, at) || subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
+      }));
+      targeted.set(at, { status: one.status, ms: Date.now() - started });
+      results.push(one);
     }
+  }
+
+  // The old tests, and planted bugs (both soft). LAST, because they change files and put them back.
+  // Neither says anything when the tests failed: that is already reported.
+  if (testResult.status === 'pass') {
+    results.push(...await runReruns(reruns, {
+      root: scanRoot, cwd, env, isolation, config, files: filesAll || files, testMs, targeted, fastMs, earlier: results, clock,
+    }));
   }
 
   // (Secrets ran FIRST — see the top of this function for why.)

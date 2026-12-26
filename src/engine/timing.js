@@ -21,6 +21,8 @@ const LABELS = Object.freeze({
   lint: 'the lint check',
   typecheck: 'the type check',
   testOne: 're-running the changed test files',
+  oldTests: 'running the old tests',
+  plantedBugs: 'the planted-bugs check',
   sandbox: 'preparing the test copy',
   judge: 'the AI judge',
 });

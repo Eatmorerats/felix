@@ -154,6 +154,13 @@ function clampRegion(text, label, capChars) {
 }
 
 /**
+ * Advice for a person, which must never change the verdict. The judge can, so it is not shown them,
+ * whatever they say. They also run after the pull request's own code, which could have rewritten the
+ * tests' runner to make either one pass, or skip.
+ */
+const NOT_FOR_THE_JUDGE = new Set(['old tests', 'planted bugs']);
+
+/**
  * @param {number} [maxPromptTokens] The seat budget the untrusted regions are sized against.
  *   Defaults to the strictest seat Felix ships; judge.js passes the env-adjusted value so a
  *   repo that lowered FELIX_JUDGE_MAX_PROMPT_TOKENS gets caps that fit its real ceiling.
@@ -165,9 +172,10 @@ function clampRegion(text, label, capChars) {
  *   directions merge differently).
  */
 function buildPrompt({
-  prTitle, criteria, diff, tier1, adversarial = false, chunk = null,
+  prTitle, criteria, diff, tier1: allChecks, adversarial = false, chunk = null,
   maxPromptTokens = DEFAULT_PROMPT_BUDGET_TOKENS,
 }) {
+  const tier1 = allChecks.filter((c) => !NOT_FOR_THE_JUDGE.has(c.name));
   // NOT clamped, deliberately. An over-sized criteria set never reaches this function: it is
   // caught in buildSpec and blocks as `spec_too_large`, because grading a truncated spec and
   // reporting the result as complete is the bypass this whole design exists to refuse.

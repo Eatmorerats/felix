@@ -109,6 +109,8 @@ request's own earlier passing runs, the line becomes a flag:
    assert like a user — see [Driving the app](#driving-the-app-opt-in) and
    [Interaction flows](#interaction-flows-opt-in). Opt-in **CRAP** flags changed functions
    that are complex *and* under-tested — see [CRAP](#crap--complex-and-under-tested-changed-functions-opt-in).
+   Last of all, when a PR edits existing tests Felix also runs [the old ones](#old-tests-did-the-change-only-pass-because-the-tests-changed),
+   and it can [plant small bugs](#planted-bugs-would-the-tests-notice-opt-in) to see if the tests notice.
 7. **Tier 3 judge** — a **cross-family** LLM (OpenAI **or** Google Gemini — pick
    the vendor with `FELIX_JUDGE_FAMILY`) rules each criterion met/unmet. Felix
    **refuses to run with an Anthropic judge** so the code generator never grades
@@ -142,6 +144,8 @@ other people's PRs, so it holds itself to it):
 | `sandbox.js` | Check out the PR head into a disposable, secret-free `git worktree` |
 | `isolation.js` | Stronger sandbox isolation for untrusted PR commands (later phase) |
 | `tier1.js` | The deterministic, non-LLM checks against the running code (install / build / test / secrets) |
+| `old-tests.js` / `planted-bugs.js` | Run the tests again with the old test files, or with a small bug planted (`after-tests.js` joins them up, `rerun.js` is what they share) |
+| `swap.js` | Change a sandbox file for a moment and put it back, never writing through a link |
 | `drive.js` | Boot and **drive** the running app — HTTP-probe routes + a headless page-load render |
 | `flows.js` | Drive the app like a **user** — named click-and-assert interaction flows |
 | `gating.js` | Turn advisory results into an authoritative gate (later phase) |
@@ -388,7 +392,7 @@ request cannot change the policy it is judged by.**
 
 | | Fields | Read from |
 |---|---|---|
-| **Policy** | `skipGlobs` · `workdir` · `gating` · `isolation` · `secrets` · `timeouts` · `smoke` · `crap` · `deps` · `drive` · `judge` | the **base ref** — the PR's own copy is ignored |
+| **Policy** | `skipGlobs` · `workdir` · `gating` · `isolation` · `secrets` · `timeouts` · `smoke` · `crap` · `deps` · `oldTests` · `plantedBugs` · `drive` · `judge` | the **base ref** — the PR's own copy is ignored |
 | **Mechanics** | `language` · `commands` · `test` | the **PR head** |
 
 Policy is read from `felix.config.json` at `pull_request.base.sha`. Change it the way you
@@ -882,6 +886,111 @@ downgrade to a labeled `skip` with a reason — never a false `cov=0` alarm. v1 
 ```json
 "crap": { "enabled": true, "threshold": 30 }
 ```
+
+### Old tests: did the change only pass because the tests changed?
+
+Felix runs the tests a pull request ships. So a change that breaks something, and also edits,
+deletes or switches off the test that would have caught it, comes out green. When a PR touches
+existing test files, their helpers, mocks, fixtures or snapshots, or the command that runs the tests,
+Felix also runs the tests **as they were on the base branch** against the new code and adds an
+`old tests` row.
+
+If the old tests fail, that is **right when the behaviour was meant to change and a warning sign
+when it was not**. No program can tell those apart, so the row asks a person and never changes the
+verdict. On by default, and only on those PRs: any other PR gets no row. When they fail, the comment
+lists the first few answers that changed, such as "net pay: was 3800, now 3700", if the test runner's
+output says so. That list is what the tests printed. Felix has not checked it. Node's own test runner does
+not say which value is the answer, so there the comment only gives the two that were compared.
+
+When the old tests fail, Felix runs the PR's own tests once more. If those fail too, the suite simply
+cannot run twice in one folder, and the row says it cannot tell instead of warning.
+
+**A pass is earned.** When the old tests succeed, Felix breaks each one on purpose and checks that the
+command now fails: one at a time up to 5 files, or in 5 groups when there are more, which shows only that
+at least one file in each group was run, and the row says so. If nobody notices,
+the command does not run that file, or runs a copy built earlier, and the row says "no answer" instead
+of passing. So a pass costs two to six more test runs, a few more when there is a build, and a fail two.
+
+Documents and pictures (`.md`, `.txt`, `.png` and so on) are never broken. A data file (JSON, YAML, CSV,
+a snapshot) that nobody notices does not stop a pass when test code was seen to run, but the row names
+it as "not shown to be used by the tests". Test code nobody notices always means "no answer".
+
+`commands.preTest` and the build (`commands.smoke`) run again before the old tests, so tests that use a
+compiled copy get a fresh one. Only the breaking is tried without the build first. If the commands
+succeed that way and then notice every broken file, that will do. If not, Felix builds for each break.
+Which files are tests, and the old commands, are read from the base branch.
+
+What it does not do:
+
+- If the suite takes over 30 seconds, only the edited test files are run, one at a time (up to 10),
+  unless the test command itself changed. If any had to be left out, the row is never a pass.
+- It all has to fit in three times the test time limit, and never more than 10 minutes. Running out is
+  "no answer".
+- It does not put back test-runner settings: `vitest.config.*`, `jest.config.*`, `.mocharc.*`,
+  `pytest.ini`, `tox.ini`, an added `conftest.py`, or the pytest and tox parts of `pyproject.toml` and
+  `setup.cfg`. Settings can leave single tests out, so when a PR edits them, or any `conftest.py`, the row
+  is never a pass. The same goes for any change to a `vite.config.*` that mentions tests.
+- A linter, format check or type check inside the test command notices a broken file as well as a test
+  does. The old tests still really succeeded, but "was run" may then mean only that it was linted.
+- It sees that a file was run, not every test in it. A test left out by name, in a file that still
+  loads, is not noticed.
+- It cannot stop code written to fool it. The PR's code could recognise a file Felix broke and fail only
+  then.
+- It follows `npm run` from script to script (pnpm and yarn too), but it cannot see tests switched off
+  inside a program that a script calls.
+- When a PR changes only the commands and no test file, there is no old test to break, so that pass
+  says only that the old commands still succeed.
+- Moving or renaming source files, or switching test runner, breaks the old tests honestly, so expect
+  the warning there. When source files moved, the warning says that can be the reason.
+- With `isolation.mode: "docker"`, it does not run once any earlier step has timed out, because the
+  container may still be running.
+
+```json
+"oldTests": { "enabled": false }
+```
+
+### Planted bugs: would the tests notice? (opt-in)
+
+A passing test proves nothing about a line it never checks. With `plantedBugs.enabled`, Felix makes
+a small mistake on purpose in a line the PR added (a plus for a minus, `<` for `<=`, a number
+changed), runs the tests, and puts the line back. The `planted bugs` row says how many the tests
+noticed and which lines were missed. It fails, advisory only, when they noticed fewer than half.
+
+It also runs the unchanged tests once before and once after. A suite that cannot run twice in one
+folder, or a planted bug that leaves a mess behind, would make every bug look noticed, so then the
+check says it cannot tell. If not one bug is noticed, it breaks the changed files completely and tries
+once more, to tell weak tests from tests that never run that code.
+
+It plants up to `maxBugs` (8 by default, 30 at most) in JavaScript, TypeScript and Python files and
+stops after `budgetMs`, so it can add **up to 2 minutes**. The same commit always gets the same bugs.
+
+What it does not do:
+
+- **It cannot catch a test that expects the wrong answer.** That test notices every planted bug. Only
+  an answer worked out by someone else catches it.
+- If the suite takes over 30 seconds, only the test files the PR touches are run.
+- The tests may run a compiled copy only if `commands.preTest`, `commands.smoke` or `commands.test`
+  makes it. Felix asks once for each changed file, by breaking it and not building. If the tests notice,
+  they read that file directly and bugs in it need no build. If not, it builds again for every bug, so
+  a slow build leaves time for fewer. A bug that is missed without a build is tried again with one
+  before it counts as missed. A copy made by anything else, such as the install step, never gets
+  the bug, and the row says so.
+- If the test command also runs a linter or a type check, a bug that only the linter notices counts as
+  noticed.
+- It does not run after a pull request that deletes or renames a test file in a project with a setup or
+  build step. A built copy of the old test may still be there, and would notice bugs for it. The same
+  goes when a file with the deleted test's name, whatever its folder and ending, is still in the repo.
+- In a very large PR it looks at only some of the changed files, and names ones it did not examine.
+- It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
+  Felix changes files.
+- Some planted bugs change nothing that matters. One miss is a hint to look, not a fault.
+
+```json
+"plantedBugs": { "enabled": true, "maxBugs": 8, "budgetMs": 120000 }
+```
+
+The AI judge is never shown either of these two rows, whatever they say. They are advice for a person,
+and they run after the PR's own code has, so any result could have been forged.
 
 ### Secrets scanning
 
