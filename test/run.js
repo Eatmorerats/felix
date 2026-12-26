@@ -72,7 +72,16 @@ const noSleep = () => Promise.resolve();
 
 let passed = 0;
 let failed = 0;
+
+// FELIX_TEST_GROUP="2/4" runs every fourth test, starting at the second. test/all.js starts one
+// process per group, because most of the time here goes on waiting for git, not on computing.
+const [GROUP, GROUPS] = (process.env.FELIX_TEST_GROUP || '1/1').split('/').map(Number);
+if (![GROUP, GROUPS].every(Number.isInteger) || GROUP < 1 || GROUP > GROUPS) throw new Error(`FELIX_TEST_GROUP must look like 2/4, got ${process.env.FELIX_TEST_GROUP}`);
+let defined = 0;
+const mine = () => defined++ % GROUPS === GROUP - 1;
+
 function test(name, fn) {
+  if (!mine()) return;
   try { fn(); console.log(`  ✓ ${name}`); passed++; }
   catch (e) { console.error(`  ✗ ${name}\n    ${e.message}`); failed++; }
 }
@@ -81,7 +90,7 @@ function test(name, fn) {
 // run after the whole sync suite completes (see the IIFE at the bottom of the file). Used by
 // the judge wire-contract tests, which drive an injected fake fetch through async judge().
 const asyncTests = [];
-function atest(name, fn) { asyncTests.push({ name, fn }); }
+function atest(name, fn) { if (mine()) asyncTests.push({ name, fn }); }
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'felix-test-'));
@@ -6094,6 +6103,32 @@ test('BASE SENTINEL — action.yml runs only its own step in that mode, with no 
   assert.ok(!/api-key|API_KEY|SUPABASE/.test(own));
 });
 
+console.log('the grouped runner behind npm test');
+const { tally } = require('./all');
+const groupOf = (name, passed, failed, defined, code = failed ? 1 : 0) => ({ name, code, out: `  ✓ x\n\n${passed} passed, ${failed} failed, ${defined} defined\n` });
+test('GROUPS — a full, passing run adds up', () => {
+  assert.deepStrictEqual(tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 2, 0, 5)]), { passed: 5, failed: 0, problems: [] });
+});
+test('GROUPS — one failing group fails the run and is named', () => {
+  const t = tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 1, 1, 5)]);
+  assert.deepStrictEqual(t.problems, ['group 2/2 failed (1 failed, exit 1)']);
+});
+test('GROUPS — a group that crashes or exits badly is never a pass', () => {
+  assert.match(tally([groupOf('1/2', 3, 0, 5), { name: '2/2', code: 1, out: 'Error: boom' }]).problems[0], /group 2\/2 stopped before it finished/);
+  assert.match(tally([groupOf('1/2', 3, 0, 5), { name: '2/2', code: 0, out: '' }]).problems[0], /stopped before it finished/);
+  assert.match(tally([groupOf('1/1', 5, 0, 5, 1)]).problems[0], /exit 1/);
+});
+test('GROUPS — one group on its own still reports its total, and a nonsense group is refused', () => {
+  const { spawnSync } = require('child_process');
+  const start = (group) => spawnSync(process.execPath, [__filename], { env: { ...process.env, FELIX_TEST_GROUP: group }, encoding: 'utf8' });
+  for (const bad of ['1.5/4', '0/4', '5/4', 'x', '1/0']) assert.match(start(bad).stderr, /FELIX_TEST_GROUP must look like 2\/4/, bad);
+  assert.match(fs.readFileSync(__filename, 'utf8'), /process\.env\.FELIX_TEST_GROUP \? `, \$\{defined\} defined`/);
+});
+test('GROUPS — a test that no group ran is caught', () => {
+  assert.deepStrictEqual(tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 1, 0, 5)]).problems, ['4 tests ran, but the file defines 5']);
+  assert.match(tally([groupOf('1/2', 3, 0, 5), groupOf('2/2', 2, 0, 6)]).problems[0], /disagree/);
+});
+
 // Run the deferred async tests (judge wire-contract) after the sync suite, then tally.
 (async () => {
   if (asyncTests.length) console.log('async — judge wire contract (R2b) + clean-env call sites');
@@ -6101,6 +6136,6 @@ test('BASE SENTINEL — action.yml runs only its own step in that mode, with no 
     try { await t.fn(); console.log(`  ✓ ${t.name}`); passed++; }
     catch (e) { console.error(`  ✗ ${t.name}\n    ${e.message}`); failed++; }
   }
-  console.log(`\n${passed} passed, ${failed} failed`);
+  console.log(`\n${passed} passed, ${failed} failed${process.env.FELIX_TEST_GROUP ? `, ${defined} defined` : ''}`);
   process.exit(failed ? 1 : 0);
 })();
