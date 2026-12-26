@@ -163,35 +163,32 @@ async function publishRefusal({ gh, owner, repo, headSha, reason, post, dryRun, 
 
 /**
  * The earlier test counts this run is compared with: every counted run of this PR, and the final
- * run of the newest PR merged into the same base branch. Never throws: the line it feeds is
- * information only.
+ * run of the last PR merged into the same base branch that has a count. `unread` says that some
+ * of it could not be read, so the comment never calls that "nothing to compare with".
+ *
+ * Never throws: the line it feeds is information only.
  */
 async function findEarlierTests({ gh, owner, repo, number, baseRef, env }) {
-  const earlier = [];
+  let mergedPRs = [];
+  let unread = false;
   try {
-    const { rows } = await fetchEarlierTests({ repo: `${owner}/${repo}`, prNumber: number }, env);
-    const others = [];
-    for (const r of rows) {
-      if (r.prNumber === number) earlier.push({ ran: r.ran, source: 'this_pr', prNumber: number });
-      else others.push(r);
-    }
-    const asked = new Map();
-    for (const r of others) {
-      if (!asked.has(r.prNumber)) {
-        if (asked.size === 5) continue;
-        asked.set(r.prNumber, await gh.getPR(owner, repo, r.prNumber));
-      }
-      const pr = asked.get(r.prNumber);
-      // Its final run: the commit that was on the PR when it merged.
-      if (pr && pr.merged_at && pr.base && pr.base.ref === baseRef && pr.head && pr.head.sha === r.headSha) {
-        earlier.push({ ran: r.ran, source: 'merged', prNumber: r.prNumber });
-        break;
-      }
-    }
+    mergedPRs = (await gh.listMergedPRs(owner, repo, baseRef)).filter((pr) => pr.number !== number && pr.head && pr.head.sha);
   } catch (e) {
-    logger.warn(`could not look up earlier test counts: ${e.message}`);
+    unread = true;
+    logger.warn(`could not list merged pull requests to compare test counts: ${e.message}`);
   }
-  return earlier;
+  const { available, own, onHeads } = await fetchEarlierTests(
+    { repo: `${owner}/${repo}`, prNumber: number, headShas: mergedPRs.map((pr) => pr.head.sha) }, env
+  );
+  const earlier = own.map(({ ran }) => ({ ran, source: 'this_pr', prNumber: number }));
+  for (const pr of mergedPRs) {
+    // Its final run: the commit that was on the PR when it merged.
+    const last = onHeads.find((r) => r.prNumber === pr.number && r.headSha === pr.head.sha);
+    if (!last) continue;
+    earlier.push({ ran: last.ran, source: 'merged', prNumber: pr.number });
+    break;
+  }
+  return { earlier, unread: unread || !available };
 }
 
 /**
@@ -376,7 +373,7 @@ async function run(opts) {
   // Earlier test counts, read before any PR code runs.
   const earlierTests = prior.available
     ? await findEarlierTests({ gh, owner, repo, number, baseRef: pr.base.ref, env })
-    : [];
+    : { earlier: [], unread: true };
 
   // (5) Sandbox.
   logger.step(5, 'preparing sandbox');
@@ -473,7 +470,7 @@ async function run(opts) {
   const result = await finalize({ gh, owner, repo, number, dryRun, post, started, meta, configSource, detected, env,
     verdictObj, spec, tier1, tier3, diff, gating, labels, judgeStatus,
     timings: clock.entries(),
-    testComparison: compareTests({ row: tier1.find((c) => c && c.name === 'test'), earlier: earlierTests }),
+    testComparison: compareTests({ row: tier1.find((c) => c && c.name === 'test'), ...earlierTests }),
     // `attempted` is folded in so the comment can say "run k of N" counting THIS run, without
     // re-deriving from a judgeStatus the renderer would otherwise have to interpret.
     freezeState: { pinned, drift: specDrift, attempts, available: prior.available, attempted: judgeStatus.attempted } });

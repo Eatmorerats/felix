@@ -97,6 +97,15 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       throw new Error(`${owner}/${repo} has more open pull requests into ${base} than Felix will page through (${prs.length}+).`);
     },
 
+    /** The pull requests merged into one base branch most recently, newest merge first. */
+    async listMergedPRs(owner, repo, base, max = 10) {
+      const closed = await gh(`/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=50`);
+      if (!closed) throw new Error(`Could not list merged pull requests for ${owner}/${repo} (not found, or no access).`);
+      return closed.filter((pr) => pr && pr.merged_at)
+        .sort((a, b) => String(b.merged_at).localeCompare(String(a.merged_at)))
+        .slice(0, max);
+    },
+
     /** The latest check run of one name on a commit, or null when there is none. */
     async getCheckRun(owner, repo, sha, name) {
       const list = await gh(`/repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100`);

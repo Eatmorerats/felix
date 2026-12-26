@@ -114,38 +114,40 @@ async function fetchPriorRuns({ repo, prNumber }, env = process.env) {
 }
 
 /**
- * Earlier test counts, for the "Fewer tests ran" line: this PR's runs and other PRs' runs,
- * newest first. Best-effort like logVerdict, because the line is information only.
+ * Earlier test counts, for the "Fewer tests ran" line: this PR's own runs, and the runs on the
+ * given commits (the final commits of merged PRs), newest first. Best-effort like logVerdict,
+ * because the line is information only.
  *
  * The counts are read out of the stored tier1_results, so there is no column of their own.
  */
-async function fetchEarlierTests({ repo, prNumber }, env = process.env) {
-  const none = { available: false, rows: [] };
+async function fetchEarlierTests({ repo, prNumber, headShas = [] }, env = process.env) {
+  const none = { available: false, own: [], onHeads: [] };
   const supabase = client(env);
   if (!supabase) return none;
-  try {
-    const query = (which) => supabase
+  const read = async (narrow) => {
+    const { data, error } = await narrow(supabase
       .from('felix_verdicts')
       .select('pr_number, head_sha, created_at, tier1_results')
-      .eq('repo', repo)[which]('pr_number', prNumber)
+      .eq('repo', repo))
       .order('created_at', { ascending: false })
-      .limit(30);
+      .limit(50);
+    if (error) throw new Error(error.message);
     const rows = [];
-    for (const { data, error } of [await query('eq'), await query('neq')]) {
-      if (error) {
-        logger.warn(`fetchEarlierTests failed: ${error.message}`);
-        return none;
-      }
-      for (const r of data || []) {
-        const test = Array.isArray(r.tier1_results) && r.tier1_results.find((c) => c && c.name === 'test');
-        const ran = test && test.status === 'pass' && test.tests ? test.tests.ran : null;
-        if (!Number.isInteger(ran) || ran < 0) continue;
-        rows.push({ prNumber: r.pr_number, headSha: r.head_sha, createdAt: r.created_at, ran });
-      }
+    for (const r of data || []) {
+      const test = Array.isArray(r.tier1_results) && r.tier1_results.find((c) => c && c.name === 'test');
+      const ran = test && test.status === 'pass' && test.tests ? test.tests.ran : null;
+      if (Number.isInteger(ran) && ran >= 0) rows.push({ prNumber: r.pr_number, headSha: r.head_sha, ran });
     }
-    return { available: true, rows };
+    return rows;
+  };
+  try {
+    return {
+      available: true,
+      own: await read((q) => q.eq('pr_number', prNumber)),
+      onHeads: headShas.length ? await read((q) => q.in('head_sha', headShas)) : [],
+    };
   } catch (e) {
-    logger.warn(`fetchEarlierTests error: ${e.message}`);
+    logger.warn(`fetchEarlierTests failed: ${e.message}`);
     return none;
   }
 }
