@@ -44,7 +44,7 @@ const NAMES = [
   { re: /^FAILED (\S+?\.py)::(.+?)(?: - (.+))?$/, file: (m) => m[1], make: (m) => ({ name: m[2].replace(/::/g, ' › '), ...(m[3] ? { why: m[3] } : {}) }) },
   // node:test: "✖ never goes below zero (2.2ms)", once as it runs and again in the list at the end.
   // As it runs a group looks the same as a test, so only the list counts, where each is one test.
-  { re: /^✖ (.+) \(\d[\d.]*ms\)$/, inNodeList: true, file: (m, last, at) => at, make: (m) => ({ name: m[1] }) },
+  { re: /^✖ (.+) \(\d[\d.]*ms\)$/, inNodeList: true, file: (m, last, place) => place, make: (m) => ({ name: m[1] }) },
   // plain scripts, Felix's own among them: "  ✗ never goes below zero"
   { re: /^✗ (.+)$/, make: (m) => ({ name: m[1] }) },
 ];
@@ -83,7 +83,7 @@ function isFailureLine(line) {
 }
 
 /** Add one stream's failing tests to `found`, by file and name. */
-function readStream(lines, found) {
+function readStream(lines, found, stream) {
   let open = [];     // the tests the next reason belongs to
   let namedAt = -1;  // the line the last of them was on
   let nodeList = false;
@@ -97,7 +97,7 @@ function readStream(lines, found) {
     if (named) {
       const { test, kind, m } = named;
       if (kind.inNodeList && !nodeList) { open = []; continue; }
-      const key = JSON.stringify([kind.file ? kind.file(m, jestFile, at) : '', test.name]);
+      const key = JSON.stringify([kind.file ? kind.file(m, jestFile, `${stream}:${at}`) : '', test.name]);
       const known = found.get(key) || test;
       found.set(key, Object.assign(known, test));
       // vitest prints one reason under several names, on lines that follow each other.
@@ -137,7 +137,7 @@ function readStream(lines, found) {
  */
 function readFailures(streams) {
   const found = new Map();
-  for (const lines of streams || []) readStream(lines.filter((l) => !l.cut), found);
+  (streams || []).forEach((lines, stream) => readStream(lines.filter((l) => !l.cut), found, stream));
   const all = [...found.values()];
   if (!all.length) return null;
   const atLeast = streams.some((lines) => lines.some((l) => l.cut));

@@ -6702,6 +6702,8 @@ test('FAILURES — two tests with one name in two files are two tests, and a rep
   assert.strictEqual(failuresIn(jest('a.test.js', 1) + jest('a.test.js', 1)).length, 1, 'jest lists them all again at the end of a long run');
   assert.strictEqual(failuresIn('FAILED a.py::test_x - KeyError\nFAILED b.py::test_x - KeyError').length, 2);
   assert.strictEqual(failuresIn('✖ failing tests:\n✖ x (1ms)\n✖ x (2ms)').length, 2);
+  const list = failureStream('✖ failing tests:\n✖ x (1ms)');
+  assert.strictEqual(readFailures([list, list]).total, 2, 'the same line of two streams is two places');
 });
 test('FAILURES — an old test says what the answer was and is, and a long list is cut with a count', () => {
   const text = Array.from({ length: 30 }, (_, i) => ` FAIL  a.test.js > t${i}\nAssertionError: expected -20300 to be -8523`).join('\n');
