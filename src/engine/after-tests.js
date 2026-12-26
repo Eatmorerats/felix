@@ -48,6 +48,8 @@ function planReruns({ root, oldSha, headSha, config, files }) {
   };
 }
 
+const LEFTOVER_TEST = 'did not run: this change deletes or renames a test file, and a built copy of the old one may still be there to notice bugs that the tests it leaves do not';
+
 /** Run whichever checks have a plan, old tests first. Only call this when the tests passed. */
 async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = [], clock = createClock(), ...rest }) {
   const c = config.commands || {};
@@ -61,11 +63,11 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
   };
   const rows = [];
   let clean = true;
+  let leftover = false;
   // Stopping `docker run` may leave the container going, still able to write to the sandbox while
   // Felix changes files there from the host. So nothing is changed after a step that timed out, and
   // planted bugs, which make time-outs likely, are not planted under docker at all.
   const docker = rest.isolation.mode === 'docker';
-  ctx.more = Boolean(plans.planted && !plans.planted.skip && !docker);
   const timedOut = docker && earlier.some((r) => r.timedOut);
   for (const [plan, name, start, label] of [
     [plans.old, oldTests.NAME, oldTests.runOldTests, LABELS.oldTests],
@@ -83,9 +85,11 @@ async function runReruns(plans, { config, testMs, fastMs = FAST_MS, earlier = []
     }
     // Files left behind by the check before would be tested as if the pull request wrote them.
     if (!clean) { rows.push(row(name, 'skip', 'did not run: the last check could not put the folder back as it was')); continue; }
+    if (leftover) { rows.push(row(name, 'skip', LEFTOVER_TEST)); continue; }
     try {
       const done = await clock.time(label, () => start(plan, ctx));
       clean = done.clean;
+      leftover = Boolean(done.leftover);
       ctx.built = Boolean(done.built); // the built folder no longer holds the pull request's own files
       if (done.row) rows.push(done.row);
     } catch (e) {

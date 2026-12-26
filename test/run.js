@@ -7107,12 +7107,19 @@ atest('NO BUILD — a mixed suite: one test loads the source, and only the built
   assert.strictEqual(planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
 });
 
-atest('OLD TESTS — a deleted test leaves no broken copy in the built folder for the planted bugs to trip over', async () => {
+atest('PLANTED BUGS — a built copy of a deleted or renamed test may still be there, so no count is given', async () => {
+  const before = { ...BUILT, 'test/two.test.js': PAY_TEST };
   for (const [name, commands] of Object.entries(BUILT_BY)) {
-    const { old, planted } = await rerunTier1({ 'src/pay.js': TIDY, 'test/two.test.js': null }, { before: { ...BUILT, 'test/two.test.js': PAY_TEST }, commands, untouched: false, config: PLANT_TWO });
-    assert.strictEqual(old.status, 'pass', `${name}: ${old.detail}`);
-    assert.strictEqual(planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines', name);
+    for (const [how, change] of [['deleted', {}], ['renamed', { 'test/three.test.js': PAY_TEST }]]) {
+      const { old, planted } = await rerunTier1({ 'src/pay.js': TIDY, 'test/two.test.js': null, ...change }, { before, commands, untouched: false, config: PLANT_TWO });
+      assert.strictEqual(old.status, 'pass', `${name}, ${how}: ${old.detail}`);
+      assert.strictEqual(planted.status, 'skip', `${name}, ${how}: ${planted.detail}`);
+      assert.match(planted.detail, /^did not run: this change deletes or renames a test file/);
+    }
   }
+  // Nothing is built, so nothing can be left behind.
+  const plain = await rerunTier1({ 'src/pay.js': TIDY, 'test/two.test.js': null }, { before: { 'test/two.test.js': PAY_TEST }, untouched: false, config: PLANT_TWO });
+  assert.strictEqual(plain.planted.detail, 'the tests noticed 2 of 2 bugs Felix planted in the changed lines');
 });
 
 atest('OLD TESTS — a deleted test, a harmless setup step and a suite that cannot run twice: it cannot tell', async () => {

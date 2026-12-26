@@ -343,7 +343,6 @@ async function proofFor(plan, work, setup, ctx, go) {
 /**
  * Put the old tests in place, run them, and put everything back.
  *
- * @param {boolean} [ctx.more]  another check will use this folder afterwards
  * @returns {Promise<{row:object|null, clean:boolean, built:boolean}>} `clean` is false when the folder
  *   is not as it was, or cannot safely be touched again. `built`: the build ran on other files than the
  *   pull request's own, so what it made is not theirs. No row when there is nothing to say.
@@ -361,18 +360,16 @@ async function runOldTests(plan, ctx) {
   const smoke = plan.smoke ?? ctx.smoke;
   const setup = setupSteps({ preTest: plan.preTest ?? ctx.preTest, smoke }, ctx);
   const built = Boolean((smoke || '').trim());
+  // Builds seldom clean up, so a built copy of a test this change deleted may stay behind, where it
+  // would notice bugs that the change's own tests do not.
+  const leftover = Boolean(setup.length && plan.gone.size);
   const swap = createSwap(ctx.root);
   const done = { ran: null, proof: {}, again: null, problem: null };
   try {
     // Removals first: on a disk that ignores case, a file renamed only by case is the same file.
     for (const p of [...plan.put].sort((a, b) => (a.data ? 1 : 0) - (b.data ? 1 : 0))) swap.put(p.file, p.data, p.mode);
     done.ran = await go([...setup, ...work.steps], { keepGoing: true, nameFailures: true });
-    if (done.ran.ok && !work.left.length && !plan.note && plan.edited.length) {
-      done.proof = await proofFor(plan, work, setup, ctx, go);
-      // The next check builds the pull request's own files first, but builds seldom clean up: the copy
-      // of a test it deleted would stay as it is now, broken. So leave a good one.
-      if (ctx.more && setup.length && plan.gone.size && !done.proof.stuck) await go(setup);
-    }
+    if (done.ran.ok && !work.left.length && !plan.note && plan.edited.length) done.proof = await proofFor(plan, work, setup, ctx, go);
   } catch (e) {
     logger.warn(`${NAME}: ${e.message}`);
     done.problem = e;
@@ -381,15 +378,15 @@ async function runOldTests(plan, ctx) {
   // A container that outlived its time limit could swap a folder for a link while Felix writes, so
   // the files stay as they are. The whole folder is thrown away at the end of the run anyway.
   done.stuck = Boolean(done.ran && (done.ran.stuck || done.proof.stuck));
-  if (done.stuck) return { row: rowFor(plan, work, ctx, done, say), clean: false, built };
+  if (done.stuck) return { row: rowFor(plan, work, ctx, done, say), clean: false, built, leftover };
   try { swap.restore(); } catch (e) {
     logger.warn(`${NAME}: ${e.message}`);
     const said = rowFor(plan, work, ctx, done, say) || say('skip', 'no answer');
-    return { row: { ...said, detail: `${said.detail}. ${NOT_BACK}` }, clean: false, built };
+    return { row: { ...said, detail: `${said.detail}. ${NOT_BACK}` }, clean: false, built, leftover };
   }
   // Only with every file back: otherwise it would not be the pull request's own tests that ran.
   if (done.ran && !done.ran.ok && !done.ran.outOfTime) done.again = await ownTestsAgain(plan, { whole: work.whole, failed: done.ran.failed }, ctx, go);
-  return { row: rowFor(plan, work, ctx, done, say), clean: !(done.again && done.again.stuck), built };
+  return { row: rowFor(plan, work, ctx, done, say), clean: !(done.again && done.again.stuck), built, leftover };
 }
 
 /** What happened, in words. */

@@ -977,6 +977,8 @@ What it does not do:
   the bug, and the row says so.
 - If the test command also runs a linter or a type check, a bug that only the linter notices counts as
   noticed.
+- It does not run after a pull request that deletes or renames a test file in a project with a setup or
+  build step. A built copy of the old test may still be there, and would notice bugs for it.
 - In a very large PR it looks at only some of the changed files, and names ones it did not examine.
 - It does not run with `isolation.mode: "docker"`. A test that never ends might still be running while
   Felix changes files.
