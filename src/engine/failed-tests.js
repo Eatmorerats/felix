@@ -6,7 +6,9 @@
  * runner's own output, so they are the pull request's words: only ever shown inside a code span,
  * and never used to decide anything.
  *
- * Output it does not recognise gives an empty list, and the row reads as it always did.
+ * A wrong line here is worse than a missing one. So a reason counts only when it comes right after
+ * the test's name in the same stream, two values are compared only where the runner itself says
+ * which is which, and anything else is shown in the runner's words or not at all.
  */
 
 const { code } = require('./summary');
@@ -16,16 +18,18 @@ const MAX_LISTED = 20;   // kept on the row
 const MAX_SHOWN = 5;     // in the comment
 const NAME_CHARS = 160;
 const WHY_CHARS = 140;
+const REACH = 8;         // lines from a name to its reason, blank ones included
 
 const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 const clean = (line) => String(line).slice(0, MAX_CHARS * 2).replace(ANSI_RE, '')
-  .replace(/[\r\u2028\u2029]/g, ' ').trim().slice(0, MAX_CHARS);
+  .replace(/[\r\u2028\u2029]/g, ' ').trim().slice(0, MAX_CHARS).toWellFormed();
 
 // A value short and plain enough to put in a sentence.
 const VALUE = "(?:-?\\d(?:[\\d.,e+-]*\\d)?|'[^']{0,80}'|\"[^\"]{0,80}\"|true|false|null|undefined|NaN)";
 const re = (source) => new RegExp(source);
 
 // ── A line that names a failing test ─────────────────────────────────────────────────────────
+const NODE_LIST = /^✖ failing tests:$/;
 const NAMES = [
   // vitest: " FAIL  src/pay.test.ts > net pay > never goes below zero"
   { re: /^FAIL\s+\S.*? > (.+)$/, shares: true, make: (m) => ({ name: m[1].replace(/ > /g, ' › ') }) },
@@ -33,10 +37,12 @@ const NAMES = [
   { re: /^FAIL\s+(\S+) \[ .+ \]$/, shares: true, make: (m) => ({ name: `${m[1]} (the whole file)` }) },
   // jest: "  ● net pay › never goes below zero"
   { re: /^● (?!Console$|Validation |Deprecation )(.+)$/, make: (m) => ({ name: m[1] }) },
-  // pytest: "FAILED tests/test_pay.py::TestPay::test_net - assert 3700 == 3800"
-  { re: /^FAILED \S+?\.py::(.+?)(?: - (.+))?$/, make: (m) => ({ name: m[1].replace(/::/g, ' › '), ...reason(m[2] || '') }) },
-  // node:test: "✖ never goes below zero (2.2ms)". A group with a failure in it looks the same.
-  { re: /^✖ (.+) \(\d[\d.]*ms\)$/, maybeGroup: true, make: (m) => ({ name: m[1] }) },
+  // pytest: "FAILED tests/test_pay.py::TestPay::test_net - assert 3700 == 3800". Which side is the
+  // answer is up to whoever wrote the test, so the comparison is quoted as it stands.
+  { re: /^FAILED \S+?\.py::(.+?)(?: - (.+))?$/, make: (m) => ({ name: m[1].replace(/::/g, ' › '), ...(m[2] ? { why: m[2] } : {}) }) },
+  // node:test: "✖ never goes below zero (2.2ms)", once as it runs and again in the list at the end.
+  // As it runs a group looks the same as a test, so only the list counts.
+  { re: /^✖ (.+) \(\d[\d.]*ms\)$/, inNodeList: true, make: (m) => ({ name: m[1] }) },
   // plain scripts, Felix's own among them: "  ✗ never goes below zero"
   { re: /^✗ (.+)$/, make: (m) => ({ name: m[1] }) },
 ];
@@ -44,16 +50,15 @@ const NAMES = [
 // ── A line that says why ─────────────────────────────────────────────────────────────────────
 const ERROR = /^(?:\w*Error|AssertionError)(?: \[\w+\])?: (.+)$/;
 const JEST_SIDE = /^(Expected|Received): +(\S.*)$/;
-const NOT_SAME = re(`^(${VALUE}) !== (${VALUE})$`);
+const NOT_SAME = re(`^(${VALUE}) !== (${VALUE})$`); // node's assert: actual !== expected
 const PAIRS = [
   re(`expected (${VALUE}) to (?:be|equal|deeply equal|strictly equal|loosely equal) (${VALUE})(?: //.*)?$`),
   re(`expected (${VALUE}) to be close to (${VALUE}),? `),
-  re(`^assert (${VALUE}) == (${VALUE})$`),
 ];
+const isValue = (text) => re(`^${VALUE}$`).test(text);
 
-/** The reason as { got, wanted } when it is two plain values, or { why } in the runner's words. */
+/** The reason as { got, wanted } when the runner says which is which, or { why } in its words. */
 function reason(text) {
-  if (!text) return {};
   for (const pair of PAIRS) {
     const m = text.match(pair);
     if (m) return { got: m[1], wanted: m[2] };
@@ -72,45 +77,66 @@ const nameOn = (text) => {
 /** Lines worth keeping from a test run, for util/exec.js to pick out as the output arrives. */
 function isFailureLine(line) {
   const text = clean(line);
-  return Boolean(nameOn(text)) || ERROR.test(text) || JEST_SIDE.test(text) || NOT_SAME.test(text);
+  return Boolean(nameOn(text)) || NODE_LIST.test(text) || ERROR.test(text) || JEST_SIDE.test(text) || NOT_SAME.test(text);
 }
 
-/** { total, list: [{ name, got, wanted, why }] } from those lines, or null when none names a test. */
-function readFailures(lines) {
-  const byName = new Map();
-  let open = []; // the tests the next reason belongs to
-  let settled = true;
-  const groups = new Set();
-  for (const line of lines || []) {
-    const text = clean(line);
+/** Add one stream's failing tests to `byName`. */
+function readStream(lines, byName) {
+  let open = [];     // the tests the next reason belongs to
+  let namedAt = -1;  // the line the last of them was on
+  let nodeList = false;
+  let sides = {};    // jest prints the two values on separate lines
+  for (const { at, text: raw } of lines) {
+    const text = clean(raw);
+    if (NODE_LIST.test(text)) { nodeList = true; open = []; continue; }
     const named = nameOn(text);
     if (named) {
-      const { test, kind: { shares, maybeGroup } } = named;
+      const { test, kind } = named;
+      if (kind.inNodeList && !nodeList) { open = []; continue; }
       const known = byName.get(test.name) || test;
       byName.set(test.name, Object.assign(known, test));
-      if (maybeGroup) groups.add(known);
-      // vitest prints one reason under several names when they all failed the same way.
-      open = shares && !settled ? [...open, known] : [known];
-      settled = !shares;
+      // vitest prints one reason under several names, on lines that follow each other.
+      open = kind.shares && at === namedAt + 1 ? [...open, known] : [known];
+      namedAt = at;
+      sides = {};
       continue;
     }
-    settled = true;
-    if (!open.length) continue;
-    const error = text.match(ERROR);
+    if (!open.length || at - namedAt > REACH) continue;
     const side = text.match(JEST_SIDE);
+    if (side) sides[side[1]] = sides[side[1]] || side[2];
     const differ = text.match(NOT_SAME);
+    const error = text.match(ERROR);
+    let found = null;
+    if (differ) found = { got: differ[1], wanted: differ[2] };
+    else if (error) found = reason(error[1]);
+    else if (sides.Expected && sides.Received) {
+      // "Expected: < 5" is a rule and not an answer, so it stays in jest's own words.
+      found = isValue(sides.Expected) && isValue(sides.Received)
+        ? { got: sides.Received, wanted: sides.Expected }
+        : { why: `expected: ${sides.Expected}, received: ${sides.Received}` };
+    }
+    if (!found) continue;
     for (const test of open) {
-      if (differ) Object.assign(test, { got: test.got ?? differ[1], wanted: test.wanted ?? differ[2] });
-      else if (side) { const key = side[1] === 'Expected' ? 'wanted' : 'got'; test[key] = test[key] ?? side[2]; }
-      else if (error && test.why === undefined && test.got === undefined) Object.assign(test, reason(error[1]));
+      if (test.got !== undefined) continue;
+      // Node says "Expected values to be strictly equal:" and gives the values two lines on.
+      if (found.got !== undefined) { delete test.why; Object.assign(test, found); } else if (!test.why) test.why = found.why;
     }
   }
-  const all = [...byName.values()];
-  // Only the tests in a group carry a reason, so a name without one is the group itself.
-  const explained = all.filter((t) => !groups.has(t) || t.why !== undefined || t.got !== undefined);
-  const list = explained.length ? explained : all;
-  return list.length ? { total: list.length, list: list.slice(0, MAX_LISTED) } : null;
 }
+
+/**
+ * { total, list: [{ name, got, wanted, why }] }, or null when no line names a test.
+ * @param {{at:number, text:string}[][]} streams  the kept lines of each stream, with line numbers
+ */
+function readFailures(streams) {
+  const byName = new Map();
+  for (const lines of streams || []) readStream(lines, byName);
+  const all = [...byName.values()];
+  return all.length ? { total: all.length, list: all.slice(0, MAX_LISTED) } : null;
+}
+
+/** `code` drops < and >, which would turn "less than 5" into "5". These look the same and are inert. */
+const show = (text, max) => code(String(text).replace(/<=/g, '≤').replace(/>=/g, '≥').replace(/</g, '＜').replace(/>/g, '＞'), max);
 
 /**
  * The list for the comment: one line per test, no bullets.
@@ -119,12 +145,12 @@ function readFailures(lines) {
 function failureLines(failures, { old = false } = {}) {
   if (!failures || !failures.list || !failures.list.length) return [];
   const lines = failures.list.slice(0, MAX_SHOWN).map((t) => {
-    const name = code(t.name, NAME_CHARS);
+    const name = show(t.name, NAME_CHARS);
     if (t.got !== undefined && t.wanted !== undefined) {
-      const [got, wanted] = [code(t.got, WHY_CHARS), code(t.wanted, WHY_CHARS)];
+      const [got, wanted] = [show(t.got, WHY_CHARS), show(t.wanted, WHY_CHARS)];
       return old ? `${name}: was ${wanted}, now ${got}` : `${name}: now ${got}, the test expects ${wanted}`;
     }
-    return t.why ? `${name}: ${code(t.why, WHY_CHARS)}` : name;
+    return t.why ? `${name}: ${show(t.why, WHY_CHARS)}` : name;
   });
   const more = failures.total - lines.length;
   return more > 0 ? [...lines, `and ${more} more`] : lines;

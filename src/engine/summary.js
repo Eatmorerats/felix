@@ -25,11 +25,12 @@ const MAX_NAME_CHARS = 60;
 function code(raw, max = MAX_NAME_CHARS) {
   const cleaned = String(raw == null ? '' : raw)
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
-    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '') // invisible, or reverse the text
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '') // invisible, or reverses the text
     .replace(/[`|<>[\]@]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, max);
+    .slice(0, max)
+    .toWellFormed(); // the cut can land in the middle of an emoji
   return `\`${cleaned || '(unnamed)'}\``;
 }
 

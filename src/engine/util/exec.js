@@ -26,7 +26,7 @@ function lineWatcher(offerLine) {
   let overlong = false;
   const offer = () => {
     const line = pending.replace(/\r$/, '');
-    if (!overlong) offerLine(line);
+    offerLine(overlong ? null : line); // null: too long to look at, but still a line to count
     pending = '';
     overlong = false;
   };
@@ -51,11 +51,12 @@ function lineWatcher(offerLine) {
  * Run `command` (a shell string) in `cwd`.
  *
  * With `keepLine`, the result also has `keptLines`: the matching lines from anywhere in the
- * output, including past the capture limit. `keepFailure` does the same into `failureLines`, which
- * has its own limit so that many failures cannot push the totals out.
+ * output, including past the capture limit. `keepFailure` does the same into `failureLines`, one
+ * list per stream of `{ at, text }` with the line number, under its own limit so that many failures
+ * cannot push the totals out.
  *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
- *   stderr:string, combined:string, timedOut:boolean, durationMs:number, keptLines?:string[], failureLines?:string[]}>}
+ *   stderr:string, combined:string, timedOut:boolean, durationMs:number, keptLines?:string[], failureLines?:object[][]}>}
  */
 function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 120000, keepLine, keepFailure } = {}) {
   return new Promise((resolve) => {
@@ -90,9 +91,12 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
     const watchers = keepLine || keepFailure ? [child.stdout, child.stderr].map((stream) => {
       const failed = [];
       failures.push(failed);
+      let at = 0;
       const watcher = lineWatcher((line) => {
+        at++;
+        if (line === null) return;
         if (keepLine && kept.length < MAX_KEPT_LINES && keepLine(line)) kept.push(line.trim());
-        if (keepFailure && failed.length < MAX_FAILURE_LINES && keepFailure(line)) failed.push(line.trim().slice(0, MAX_FAILURE_CHARS));
+        if (keepFailure && failed.length < MAX_FAILURE_LINES && keepFailure(line)) failed.push({ at, text: line.trim().slice(0, MAX_FAILURE_CHARS) });
       });
       stream.on('data', (d) => watcher.write(d));
       return watcher;
@@ -126,7 +130,7 @@ function run(command, { cwd = process.cwd(), env = process.env, timeoutMs = 1200
         timedOut,
         durationMs: Date.now() - started,
         ...(keepLine ? { keptLines: kept } : {}),
-        ...(keepFailure ? { failureLines: failures.flat() } : {}),
+        ...(keepFailure ? { failureLines: failures } : {}),
       });
     };
 
