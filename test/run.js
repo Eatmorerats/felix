@@ -5343,7 +5343,7 @@ test('install-browser.sh: pinned, scripts off, clean environment, a failure only
 // ── Base freshness: the merged sandbox, the "Felix base" check, and the push sentinel ─────────
 
 const { execFileSync } = require('child_process');
-const { run: execRunForTest } = require('../src/engine/util/exec');
+const { run: execRunForTest, MAX_CAPTURE } = require('../src/engine/util/exec');
 const { runBaseSentinel, publishBaseCheck, CHECK_NAME: BASE_CHECK } = require('../src/engine/base-sentinel');
 
 /**
@@ -5400,8 +5400,8 @@ async function sandboxOn(fx, over = {}) {
 }
 
 /** Drive the real run() against a fixture with GitHub stubbed. Records any Tier 1 call. */
-async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], files, failBaseWrite, failAllBaseWrites, written = [], attempted = [] } = {}) {
-  const restore = stubGitHubFor({ commands: { test: 'true' } }, {
+async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], files, failBaseWrite, failAllBaseWrites, written = [], attempted = [], env = {}, tier1Rows = [], otherPRs = {}, asked = [], config } = {}) {
+  const restore = stubGitHubFor(config || { commands: { test: 'true' } }, {
     body: '## Acceptance criteria\n- [ ] POST /api/x returns 201\n',
     head: { sha: fx.headSha, repo: { fork: false, full_name: 'o/r' } },
     base: { sha: 'basesha', ref: baseRef, repo: { full_name: 'o/r' } },
@@ -5431,6 +5431,11 @@ async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], file
       // Still handed to the stub below, which records it.
     }
     if (files && /\/files/.test(String(url))) return reply(files);
+    if (/\/pulls\?state=closed/.test(String(url))) {
+      asked.push(new URL(String(url)).searchParams.get('base'));
+      if (otherPRs instanceof Error) throw otherPRs;
+      return reply(Object.entries(otherPRs).map(([n, pr]) => ({ number: Number(n), ...pr })));
+    }
     if (!/\/git\/ref\/heads\//.test(String(url))) return stubbed(url, init);
     publishedAtRead.push(baseWrites);
     const sha = tips[Math.min(reads++, tips.length - 1)];
@@ -5439,10 +5444,11 @@ async function runOnFixture(fx, { baseRef = 'develop', tips = [fx.baseTip], file
   const tier1Calls = [];
   const fakeTier1 = async (args) => {
     tier1Calls.push({ sawBaseFile: fs.existsSync(path.join(args.cwd, 'base-only.txt')), secretsAtHead: args.secretsAtHead });
-    return { results: [], installFailed: false };
+    if (tier1Rows.length) await args.clock.time("the project's own tests", () => new Promise((r) => setTimeout(r, 5)));
+    return { results: tier1Rows, installFailed: false };
   };
   try {
-    const result = await felixRun({ target: 'o/r#1', repoPath: fx.work, dryRun: false, post: true, env: { GITHUB_TOKEN: 't' }, deps: { runTier1: fakeTier1 } });
+    const result = await felixRun({ target: 'o/r#1', repoPath: fx.work, dryRun: false, post: true, env: { GITHUB_TOKEN: 't', ...env }, deps: { runTier1: fakeTier1 } });
     const checks = restore.calls.filter((c) => /^(POST|PATCH)$/.test(c.method) && /\/check-runs(\/\d+)?$/.test(c.url)).map((c) => JSON.parse(c.body));
     return { result, checks, tier1Calls, publishedAtRead, attempted };
   } finally {
@@ -6101,6 +6107,427 @@ test('BASE SENTINEL — action.yml runs only its own step in that mode, with no 
   assert.match(own, /if: inputs\.mode == 'base-sentinel'/);
   assert.match(own, /node bin\/felix\.js base-sentinel/);
   assert.ok(!/api-key|API_KEY|SUPABASE/.test(own));
+});
+
+// ── Run facts: where the time went, and how many tests ran ───────────────────────────────────
+// Information only. The tests that matter most are the ones proving these cannot move a verdict.
+console.log('run facts — time line and test count');
+
+const { LABELS: TIME_LABELS, createClock, duration, timeLine } = require('../src/engine/timing');
+const { isSummaryLine, parseTestCount, compareTests, testLines } = require('../src/engine/test-count');
+const { fetchEarlierTests } = require('../src/engine/log');
+const { runPreflight, formatPreflight } = require('../src/engine/preflight');
+
+test('durations round to whole seconds before splitting into minutes', () => {
+  const cases = [[0, 'under 1 s'], [999, 'under 1 s'], [1000, '1 s'], [13200, '13 s'], [59400, '59 s'],
+    [59600, '1 min'], [119700, '2 min'], [177000, '2 min 57 s'], [180000, '3 min']];
+  for (const [ms, want] of cases) assert.strictEqual(duration(ms), want, `${ms} ms`);
+});
+
+test('the time line names the total, the slowest step and its whole-percent share', () => {
+  const entries = [{ label: TIME_LABELS.install, ms: 30000 }, { label: TIME_LABELS.test, ms: 177000 }];
+  assert.strictEqual(timeLine({ entries, totalMs: 233000 }),
+    "3 min 53 s in total. Slowest: the project's own tests, 2 min 57 s (76%).");
+  assert.match(timeLine({ entries: [{ label: 'the build', ms: 1 }], totalMs: 100000 }), /\(under 1%\)\.$/);
+  assert.match(timeLine({ entries: [{ label: 'the build', ms: 9000 }], totalMs: 5000 }), /\(100%\)\.$/);
+});
+
+test('a run that executed nothing gets no time line', () => {
+  assert.strictEqual(timeLine({ entries: [], totalMs: 1000 }), null);
+  for (const totalMs of [0, -1, NaN, Infinity, undefined]) {
+    assert.strictEqual(timeLine({ entries: [{ label: 'the build', ms: 1 }], totalMs }), null, String(totalMs));
+  }
+});
+
+atest('the clock accumulates one label and records a step that throws', async () => {
+  let t = 0;
+  const clock = createClock({ now: () => t });
+  await clock.time('a', () => { t += 10; });
+  await clock.time('a', async () => { t += 5; });
+  await assert.rejects(() => clock.time('b', () => { t += 7; throw new Error('boom'); }), /boom/);
+  assert.deepStrictEqual(clock.entries(), [{ label: 'a', ms: 15 }, { label: 'b', ms: 7 }]);
+});
+
+const ansi = (s) => `\u001b[2m${s.slice(0, 6)}\u001b[22m\u001b[32m${s.slice(6)}\u001b[39m`;
+const COUNTS = [
+  ['      Tests  3 failed | 1240 passed | 5 skipped | 2 todo (1250)', 1243, 7, 'vitest'],
+  ['      Tests  12 passed (12)', 12, 0, 'vitest'],
+  ['      Tests  1 expected fail | 2 passed (3)', 3, 0, 'vitest'],
+  ['      Tests  no tests', 0, 0, 'vitest'],
+  ['Tests:       1 failed, 2 skipped, 3 todo, 100 passed, 106 total', 101, 5, 'jest'],
+  ['Tests:       0 total', 0, 0, 'jest'],
+  ['===== 120 passed, 3 skipped, 1 failed, 2 warnings in 4.32s =====', 121, 3, 'pytest'],
+  ['4 passed, 1 xfailed, 2 xpassed, 1 error, 9 deselected in 0.10s', 7, 0, 'pytest'],
+  ['= 5 passed in 125.40s (0:02:05) =', 5, 0, 'pytest'],
+  ['no tests ran in 0.01s', 0, 0, 'pytest'],
+  ['3 passed, 2 subtests passed in 0.20s', 3, 0, 'pytest'],
+  ['== 1 failed, 3 passed, 1 subtests failed, 2 reruns in 0.20s ==', 4, 0, 'pytest'],
+];
+
+test('each runner’s summary is counted, with and without ANSI colours', () => {
+  for (const [line, ran, skipped, runner] of COUNTS) {
+    for (const text of [line, ansi(line)]) {
+      assert.ok(isSummaryLine(text), JSON.stringify(text));
+      assert.deepStrictEqual(parseTestCount(['noise', text]), { ran, skipped, runner }, JSON.stringify(text));
+    }
+  }
+});
+
+test('ordinary log lines that look like a summary are not counted', () => {
+  const lines = [
+    ' Test Files  4 passed (4)', 'Test Suites: 2 passed, 2 total', 'Snapshots:   1 passed, 1 total',
+    'Tests passed', 'Tests  12 passed', 'Tests: all good', 'we saw 5 passed in 2s today',
+    '5 passed in the last round', '5 warnings in 0.30s', '12 passed, 0 failed', 'log: Tests  12 passed (12)', '',
+  ];
+  for (const line of lines) assert.strictEqual(isSummaryLine(line), false, line);
+  assert.strictEqual(parseTestCount(lines), null);
+  assert.strictEqual(parseTestCount([]), null);
+  assert.strictEqual(parseTestCount(undefined), null);
+});
+
+test('several suites add up, and absurd numbers or too many summaries are not counted', () => {
+  assert.deepStrictEqual(parseTestCount([COUNTS[1][0], COUNTS[1][0]]), { ran: 24, skipped: 0, runner: 'vitest' });
+  assert.deepStrictEqual(parseTestCount([COUNTS[1][0], '3 passed in 1.00s']), { ran: 15, skipped: 0, runner: 'mixed' });
+  assert.strictEqual(parseTestCount(['10000000 passed in 1s']), null);
+  assert.strictEqual(parseTestCount(Array(2).fill('9999999 passed in 1s')), null);
+  assert.strictEqual(parseTestCount(Array(50).fill('1 passed in 1s')).ran, 50);
+  assert.strictEqual(parseTestCount(Array(51).fill('1 passed in 1s')), null);
+});
+
+test('a hostile near-summary line is rejected quickly', () => {
+  const started = Date.now();
+  for (const line of [`${'='.repeat(60000)} x`, `1 passed${', 1 passed'.repeat(6000)} x`,
+    `Tests  1 passed${' | 1 passed'.repeat(5000)} x`, `Tests:${' '.repeat(60000)}x`]) {
+    assert.strictEqual(isSummaryLine(line), false);
+  }
+  assert.ok(Date.now() - started < 1000, 'the regexes must not backtrack');
+});
+
+/** Run a node script through the real run(), from a temp dir. */
+async function runScript(body, opts = {}) {
+  const d = tmpdir();
+  fs.writeFileSync(path.join(d, 's.js'), body);
+  try { return await execRunForTest('node s.js', { cwd: d, ...opts }); }
+  finally { fs.rmSync(d, { recursive: true, force: true }); }
+}
+
+atest('run() keepLine: a line split across chunks, \\r\\n, split characters and no last newline', async () => {
+  const body = `
+    const e = Buffer.from('é end');
+    const steps = [() => process.stdout.write('Tests  12'), () => process.stdout.write(' passed (12)\\r\\n'),
+      () => process.stdout.write(e.subarray(0, 1)), () => process.stdout.write(e.subarray(1)),
+      () => process.stdout.write('\\nx'.padEnd(2)), () => process.stderr.write('last on stderr')];
+    const next = () => { const s = steps.shift(); if (s) { s(); setTimeout(next, 40); } };
+    next();`;
+  const r = await runScript(body, { keepLine: (l) => l !== 'x' });
+  assert.deepStrictEqual(r.keptLines.sort(), ['Tests  12 passed (12)', 'last on stderr', 'é end']);
+});
+
+atest('run() keepLine: drops an endless line, caps length and count, and changes nothing without it', async () => {
+  const body = `process.stdout.write('a'.repeat(300000) + '\\n' + 'b'.repeat(1000) + '\\n' + 'c\\n'.repeat(80));`;
+  const r = await runScript(body, { keepLine: () => true });
+  assert.strictEqual(r.keptLines.length, 51);
+  assert.strictEqual(r.keptLines[0], 'b'.repeat(500), 'the 300 KB line is dropped, the next one cut to 500');
+  const plain = await runScript(body);
+  assert.ok(!('keptLines' in plain));
+  assert.strictEqual(plain.code, r.code);
+  // Past the cap the length depends on how the OS cut the output up, with or without keepLine.
+  for (const k of ['stdout', 'stderr', 'combined']) assert.ok(plain[k].slice(0, MAX_CAPTURE) === r[k].slice(0, MAX_CAPTURE), k);
+});
+
+atest('runTier1: the test row is counted even when the summary prints after 200 KB', async () => {
+  const d = tier1Repo({
+    'big.js': "process.stdout.write('noise line\\n'.repeat(30000));\nprocess.stdout.write('      Tests  41 passed | 1 skipped (42)\\n');\n",
+    'ok.js': "console.log('1 passed in 1.00s');\n",
+    'a.test.js': '',
+  });
+  const clock = createClock();
+  try {
+    const { results } = await runTier1({
+      cwd: d, repoRoot: d, env: process.env, clock,
+      files: [{ filename: 'a.test.js', status: 'added' }], repoPath: d, headSha: 'HEAD',
+      config: { commands: { ...NO_CMDS, test: 'node big.js', lint: 'node ok.js', testOne: 'node ok.js' }, timeouts: {}, smoke: {}, secrets: {} },
+    });
+    const row = results.find((r) => r.name === 'test');
+    assert.ok(!/41 passed/.test(row.output.slice(-200)), 'anti-vacuity: the summary must be past the capture limit');
+    assert.deepStrictEqual(row.tests, { ran: 41, skipped: 1, runner: 'vitest' });
+    for (const other of results.filter((r) => r.name !== 'test')) assert.ok(!('tests' in other), other.name);
+    // Only steps with a command are timed: no install, preTest, build or type check here.
+    assert.deepStrictEqual(clock.entries().map((e) => e.label),
+      [TIME_LABELS.secrets, TIME_LABELS.test, TIME_LABELS.lint, TIME_LABELS.testOne]);
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+atest('runTier1: an unreadable test command counts as null, a timed-out one gets no count', async () => {
+  const d = tier1Repo({ 'plain.js': "console.log('all good');\n", 'slow.js': 'setTimeout(() => {}, 4000);\n' });
+  const go = async (commands, timeouts) => (await runTier1({
+    cwd: d, repoRoot: d, env: process.env, files: [], repoPath: d, headSha: 'HEAD',
+    config: { commands: { ...NO_CMDS, ...commands }, timeouts, smoke: {}, secrets: {} },
+  })).results.find((r) => r.name === 'test');
+  try {
+    assert.strictEqual((await go({ test: 'node plain.js' }, {})).tests, null);
+    assert.ok(!('tests' in await go({ test: 'node slow.js' }, { testMs: 500 })));
+    assert.ok(!('tests' in await go({ test: '' }, {})));
+  } finally {
+    await new Promise((r) => setTimeout(r, 4500)); // Windows: let the orphaned node exit
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+const testRow = (ran, extra = {}) => ({ name: 'test', tier: 1, status: 'pass', hard: true, detail: 'exit 0', output: '', tests: ran === null ? null : { ran, skipped: 5, runner: 'vitest' }, ...extra });
+const merged = (ran, prNumber = 120) => ({ ran, source: 'merged', prNumber });
+const thisPr = (ran) => ({ ran, source: 'this_pr', prNumber: 7 });
+const linesFor = (row, earlier) => testLines(compareTests({ row, earlier }));
+
+test('a fall, no fall, a vanished count and no earlier count each read plainly', () => {
+  assert.deepStrictEqual(linesFor(testRow(1180), [merged(1240)]), ['⚠️ **Fewer tests ran:** 1,180 now (5 skipped), 1,240 in pull request number 120, the last one merged with a count. That is 60 fewer. Someone should confirm they were meant to go.']);
+  assert.deepStrictEqual(linesFor(testRow(1240), [merged(1238)]), ['**Tests run:** 1,240 ran, 5 skipped. No fewer than the 1,238 in pull request number 120, the last one merged with a count.']);
+  assert.deepStrictEqual(linesFor(testRow(1240), []), ['**Tests run:** 1,240 ran, 5 skipped. No earlier count found to compare with.']);
+  assert.deepStrictEqual(linesFor(testRow(null), []), ['**Tests run:** not counted. The test command prints no total Felix can read.']);
+  assert.deepStrictEqual(linesFor(testRow(null), [merged(1240)]), ['⚠️ **Fewer tests ran:** none counted now, 1,240 in pull request number 120, the last one merged with a count. Someone should confirm the tests still run.']);
+});
+
+test('the baseline is the higher count, merged wins a tie, and no "#number" is ever written', () => {
+  assert.match(linesFor(testRow(5), [merged(8), thisPr(9)])[0], /9 in an earlier run of this pull request\./);
+  assert.match(linesFor(testRow(5), [thisPr(9), merged(9)])[0], /9 in pull request number 120, the last one merged with a count/);
+  assert.match(linesFor(testRow(5), [merged(9), thisPr(9)])[0], /9 in pull request number 120, the last one merged with a count/);
+  for (const l of [...linesFor(testRow(5), [merged(9)]), ...linesFor(testRow(null), [merged(9)]), ...linesFor(testRow(10), [merged(9)])]) {
+    assert.ok(!/#\d/.test(l), l);
+  }
+});
+
+test('a comparison that never happened says so, and a run of nothing is flagged even with nothing to compare', () => {
+  const lines = (row, earlier, unread) => testLines(compareTests({ row, earlier, unread }));
+  assert.deepStrictEqual(lines(testRow(600), [], true), ['**Tests run:** 600 ran, 5 skipped. Not compared: Felix could not read the earlier runs this time.']);
+  assert.match(lines(testRow(600), [thisPr(1240)], true)[0], /Fewer tests ran:\*\* 600 now \(5 skipped\), 1,240 in an earlier run/);
+  for (const unread of [true, false]) {
+    assert.deepStrictEqual(lines(testRow(0), [], unread), ['⚠️ **No tests ran:** the test command passed, but it counted 0 tests run and 5 skipped. Someone should confirm the tests still run.']);
+  }
+  assert.match(lines(testRow(0), [merged(0)])[0], /No tests ran/);
+  assert.match(lines(testRow(0), [merged(3)])[0], /Fewer tests ran:\*\* 0 now \(5 skipped\), 3 in/);
+});
+
+test('short against this PR’s own past but not against the last merge: the merge is named as a likely reason', () => {
+  const [line] = linesFor(testRow(1180), [thisPr(1240), merged(1180, 130)]);
+  assert.strictEqual(line, '⚠️ **Fewer tests ran:** 1,180 now (5 skipped), 1,240 in an earlier run of this pull request. That is 60 fewer. Pull request number 130, the last one merged with a count, had 1,180, so that merge may be the reason.');
+  assert.ok(!/may be the reason/.test(linesFor(testRow(1100), [thisPr(1240), merged(1180)])[0]), 'short against both');
+});
+
+test('a run that did not pass is never compared', () => {
+  for (const row of [undefined, testRow(1, { status: 'fail' }), testRow(1, { status: 'skip' })]) {
+    assert.strictEqual(compareTests({ row, earlier: [merged(100)] }).state, 'not_run');
+    assert.deepStrictEqual(linesFor(row, [merged(100)]), []);
+  }
+});
+
+test('a hostile row never prints raw text', () => {
+  for (const ran of ['<img>', -1, NaN, 1e12, 1.5]) {
+    const out = linesFor(testRow(0, { tests: { ran, skipped: '<img>' } }), [merged(3), { ran: '<img>', source: 'merged', prNumber: '<img>' }]);
+    assert.ok(!/<img>|NaN|-1|1\.5|000,000/.test(out.join()), `${ran}: ${out}`);
+    assert.match(out[0], /none counted now, 3 /);
+  }
+  assert.match(linesFor(testRow(1, { tests: { ran: 1, skipped: '<img>' } }), [])[0], /1 ran, 0 skipped/);
+  assert.deepStrictEqual(testLines({ state: 'fell', ran: '<img>', skipped: 0, baseline: merged(3) }), []);
+  assert.ok(!testLines({ state: 'fell', ran: 1, skipped: 0, baseline: { ran: 3, source: '<img>', prNumber: '<img>' } })[0].includes('<img>'));
+  assert.deepStrictEqual(testLines(null), []);
+});
+
+const factTier1 = (ran) => [{ name: 'install', tier: 1, status: 'pass', hard: true, detail: 'exit 0', output: '' }, testRow(ran)];
+
+test('the judge prompt and compose() are identical with and without a fall', () => {
+  const bare = factTier1(1).map(({ tests, ...row }) => row);
+  const spec = { hadRealSpec: true, total: 1, mappedCount: 1, source: 'PR description', criteria: [{ text: 'c' }], size: { overLimit: false } };
+  const args = { prTitle: 'x', criteria: spec.criteria, diff: 'd' };
+  const fixed = (p) => p.replace(/FELIX-[A-Z0-9-]+/g, 'F');
+  assert.strictEqual(fixed(buildPrompt({ ...args, tier1: factTier1(1) })), fixed(buildPrompt({ ...args, tier1: bare })));
+  const judged = { triage: { skipped: false }, spec, tier3: null };
+  assert.deepStrictEqual(compose({ ...judged, tier1: factTier1(1) }), compose({ ...judged, tier1: bare }));
+});
+
+const RENDER_BASE = { verdict: 'VERIFIED', spec: null, tier1: factTier1(1180), tier3: null, required_to_pass: [], meta: { durationMs: 233000 } };
+const TIMINGS = [{ label: TIME_LABELS.test, ms: 177000 }];
+const FALL = compareTests({ row: testRow(1180), earlier: [merged(1240)] });
+
+test('render adds exactly one time line and the test line to the report card', () => {
+  const body = render({ ...RENDER_BASE, timings: TIMINGS, testComparison: FALL });
+  assert.strictEqual((body.match(/Where the time went/g) || []).length, 1);
+  assert.match(body, /\n- ⏱️ \*\*Where the time went:\*\* 3 min 53 s in total\..*\n- ⚠️ \*\*Fewer tests ran:\*\* 1,180 now.*\n\n/);
+  assert.ok(!/⚠️ ⚠️|🔢 ⚠️/.test(body), 'one icon, not two');
+  assert.match(render({ ...RENDER_BASE, testComparison: compareTests({ row: testRow(3) }) }), /\n- 🔢 \*\*Tests run:\*\* 3 ran/);
+});
+
+test('render is byte-identical without the new arguments, and a run that executed nothing prints no time', () => {
+  const plain = render(RENDER_BASE);
+  assert.strictEqual(render({ ...RENDER_BASE, timings: undefined, testComparison: undefined }), plain);
+  assert.ok(!/Where the time went|Tests run|Fewer tests/.test(plain));
+  const skipped = { ...RENDER_BASE, verdict: 'SKIPPED' };
+  assert.strictEqual(render({ ...skipped, tier1: [], timings: TIMINGS }), render({ ...skipped, tier1: [] }));
+  assert.match(render({ ...skipped, timings: TIMINGS }), /Where the time went/, 'pre-flight runs the checks on a docs-only change too');
+  const unrun = [{ name: 'test', tier: 1, status: 'skip', hard: true, detail: 'install failed', output: '' }];
+  assert.ok(!/Where the time went/.test(render({ ...RENDER_BASE, tier1: unrun, timings: TIMINGS })));
+});
+
+test('formatPreflight prints both facts as plain lines with an icon and words', () => {
+  const result = {
+    verdict: 'VERIFIED', snapshot: { sha: 'a'.repeat(40) }, base: {}, criteriaPresent: null, warnings: [],
+    tier1: factTier1(1180), timings: TIMINGS, testComparison: FALL, meta: { durationMs: 233000 },
+  };
+  const out = formatPreflight(result);
+  assert.match(out, /\ntime       ⏱️ 3 min 53 s in total\./);
+  assert.match(out, /\ntests      ⚠️ Fewer tests ran: 1,180 now/);
+  assert.ok(!out.includes('**'));
+  assert.match(formatPreflight({ ...result, testComparison: compareTests({ row: testRow(3) }) }), /\ntests      🔢 3 ran, 5 skipped\./);
+  assert.ok(!/\ntime |\ntests /.test(formatPreflight({ ...result, tier1: [], testComparison: null })));
+});
+
+atest('pre-flight times the test copy and the judge, counts tests, and compares with nothing', async () => {
+  const d = tmpdir();
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...a], { cwd: d, stdio: 'pipe' });
+  fs.writeFileSync(path.join(d, 'package.json'), JSON.stringify({ name: 'f', version: '1.0.0' }));
+  fs.writeFileSync(path.join(d, 't.js'), "console.log('3 passed in 1.00s');\n");
+  fs.writeFileSync(path.join(d, 'felix.config.json'), JSON.stringify({ commands: { install: 'node -v', test: 'node t.js' } }));
+  git('init', '-q', '-b', 'main');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'base');
+  fs.writeFileSync(path.join(d, 'app.js'), 'const x = 1;\n');
+  fs.mkdirSync(path.join(d, '.felix'));
+  fs.writeFileSync(path.join(d, '.felix', 'preflight-criteria.md'), '## Acceptance criteria\n- [ ] app.js sets x to 1\n');
+  try {
+    const result = await runPreflight({
+      repoPath: d, judge: true, env: { OPENAI_API_KEY: 'k' },
+      deps: { createJudge: () => async () => ({ criteria: [{ text: 'c', met: true }], family: 'openai', model: 'm' }) },
+    });
+    const labels = result.timings.map((e) => e.label);
+    for (const l of [TIME_LABELS.sandbox, TIME_LABELS.test, TIME_LABELS.judge]) assert.ok(labels.includes(l), `${l}: ${labels}`);
+    assert.strictEqual(result.testComparison.state, 'first');
+    assert.strictEqual(result.testComparison.ran, 3);
+    assert.match(result.body, /Where the time went/);
+  } finally { disarmModuleLock(); fs.rmSync(d, { recursive: true, force: true }); }
+});
+
+/** A stand-in verdict store, swapped into the preload cache that log.js builds its client from. */
+async function withStore(rows, fn, { earlierFails } = {}) {
+  const loaded = preloadOptional();
+  const saved = loaded.supabaseCreateClient;
+  const inserted = [];
+  loaded.supabaseCreateClient = () => ({
+    from() {
+      const filters = [];
+      let limit = 0;
+      let newestFirst = false;
+      const q = {
+        select: () => q,
+        eq: (k, v) => { filters.push((r) => r[k] === v); return q; },
+        in: (k, v) => { filters.push((r) => v.includes(r[k])); return q; },
+        order: (k, o) => { newestFirst = o.ascending === false; return q; },
+        limit: (n) => { limit = n; return q; },
+        insert: async (row) => { inserted.push(row); return { error: null }; },
+        then(resolve, reject) {
+          if (limit && earlierFails) return Promise.resolve({ data: null, error: { message: 'store down' } }).then(resolve, reject);
+          const data = rows.filter((r) => filters.every((f) => f(r)))
+            .sort((a, b) => (newestFirst ? -1 : 1) * a.created_at.localeCompare(b.created_at));
+          return Promise.resolve({ data: limit ? data.slice(0, limit) : data, error: null }).then(resolve, reject);
+        },
+      };
+      return q;
+    },
+  });
+  try { return await fn(inserted); }
+  finally { loaded.supabaseCreateClient = saved; }
+}
+
+const STORE_ENV = { SUPABASE_URL: 'https://example.supabase.co', SUPABASE_SERVICE_ROLE_KEY: 'service-key' };
+const stored = (pr, ran, { head = `head${pr}`, at = pr, status = 'pass' } = {}) => ({
+  repo: 'o/r', pr_number: pr, head_sha: head, created_at: `2026-01-01T00:00:${String(at).padStart(2, '0')}Z`,
+  tier1_results: [{ name: 'test', status, tests: { ran } }],
+});
+const mergedPR = (pr, over = {}) => ({ merged_at: `2026-01-02T00:00:${String(pr).padStart(2, '0')}Z`, head: { sha: `head${pr}` }, ...over });
+
+atest('fetchEarlierTests keeps only counted passing rows, and a down store is just unavailable', async () => {
+  const rows = [stored(1, 10), stored(2, 20), stored(3, 30, { status: 'fail' }), stored(4, -1), stored(5, '9'),
+    { ...stored(6, 0), tier1_results: null }, { ...stored(8, 1), repo: 'o/other' }];
+  await withStore(rows, async () => {
+    const got = await fetchEarlierTests({ repo: 'o/r', prNumber: 1, headShas: [2, 3, 4, 5, 6, 8].map((n) => `head${n}`) }, STORE_ENV);
+    assert.deepStrictEqual(got, { available: true, own: [{ prNumber: 1, headSha: 'head1', ran: 10 }], onHeads: [{ prNumber: 2, headSha: 'head2', ran: 20 }] });
+    assert.deepStrictEqual((await fetchEarlierTests({ repo: 'o/r', prNumber: 1 }, STORE_ENV)).onHeads, [], 'no commits, no second read');
+  });
+  await withStore(rows, async () => {
+    assert.deepStrictEqual(await fetchEarlierTests({ repo: 'o/r', prNumber: 1 }, STORE_ENV), { available: false, own: [], onHeads: [] });
+  }, { earlierFails: true });
+  assert.deepStrictEqual(await fetchEarlierTests({ repo: 'o/r', prNumber: 1 }, {}), { available: false, own: [], onHeads: [] });
+});
+
+/** run() on a real fixture with this run counting 1180, against a given history. */
+async function factRun(history, { otherPRs = {}, earlierFails } = {}) {
+  const asked = [];
+  return withStore(history, async (inserted) => {
+    const out = await runOnFixture(baseFixture(), { env: STORE_ENV, tier1Rows: factTier1(1180), otherPRs, asked });
+    return { ...out, asked, inserted };
+  }, { earlierFails });
+}
+
+atest('run(): a fall is shown, stored with the row, and changes nothing that decides', async () => {
+  const fall = await factRun([stored(5, 1240)], { otherPRs: { 5: mergedPR(5) } });
+  const same = await factRun([]);
+  assert.match(fall.result.body, /⚠️ \*\*Fewer tests ran:\*\* 1,180 now \(5 skipped\), 1,240 in pull request number 5, the last one merged with a count/);
+  assert.match(same.result.body, /1,180 ran, 5 skipped\. No earlier count/);
+  assert.match(fall.result.body, /Where the time went:\*\* /);
+  for (const key of ['verdict', 'required_to_pass', 'gate']) assert.deepStrictEqual(fall.result[key], same.result[key], key);
+  const published = (run) => run.checks.filter((c) => c.name === 'Felix verdict').map((c) => [c.conclusion, c.output.title]);
+  assert.deepStrictEqual(published(fall), published(same));
+  assert.strictEqual(fall.inserted[0].cause, same.inserted[0].cause);
+  assert.strictEqual(fall.inserted[0].tier1_results[1].tests.ran, 1180);
+  assert.strictEqual(fall.result.testComparison.state, 'fell');
+  // The copy is timed by index.js, the tests through the clock it handed to Tier 1.
+  for (const l of [TIME_LABELS.sandbox, TIME_LABELS.test]) assert.ok(fall.result.timings.some((e) => e.label === l), l);
+});
+
+atest('run(): this PR’s own earlier run counts', async () => {
+  const run = await factRun([stored(1, 1200, { head: 'older' })]);
+  assert.match(run.result.body, /1,200 in an earlier run of this pull request\./);
+  assert.deepStrictEqual(run.asked, ['develop'], 'one question to GitHub, about this base branch');
+});
+
+atest('run(): an unmerged PR and a non-final head are ignored', async () => {
+  const run = await factRun(
+    [stored(6, 9000), stored(7, 9000, { head: 'not-final' }), stored(4, 1100, { at: 2 })],
+    { otherPRs: { 6: mergedPR(6, { merged_at: null }), 7: mergedPR(7), 4: mergedPR(4) } }
+  );
+  assert.match(run.result.body, /No fewer than the 1,100 in pull request number 4, the last one merged with a count\./);
+});
+
+atest('listMergedPRs reads on past closed-but-unmerged pages, and never calls a cut-off list empty', async () => {
+  const real = globalThis.fetch;
+  const pages = async (list) => {
+    globalThis.fetch = async (url) => {
+      const page = Number(new URL(String(url)).searchParams.get('page'));
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => list[page - 1] || [] };
+    };
+    return createGitHub('t').listMergedPRs('o', 'r', 'main');
+  };
+  const unmerged = Array(100).fill({ number: 1, merged_at: null });
+  try {
+    const got = await pages([unmerged, [{ number: 8, merged_at: '2026-01-01T00:00:00Z' }, { number: 9, merged_at: '2026-01-03T00:00:00Z' }]]);
+    assert.deepStrictEqual(got.map((p) => p.number), [9, 8]);
+    assert.deepStrictEqual(await pages([[]]), []);
+    await assert.rejects(pages([unmerged, unmerged, unmerged]), /Found only 0 merged/);
+  } finally { globalThis.fetch = real; }
+});
+
+atest('run(): the last merge decides, not the last run, however many other PRs ran since', async () => {
+  // 3 ran after 4 did, but 4 merged after 3. Then 40 runs of PRs still open.
+  const busy = Array.from({ length: 40 }, (_, i) => stored(50 + (i % 9), 9000, { at: 10 + i }));
+  const run = await factRun([stored(3, 1300, { at: 9 }), stored(4, 1240, { at: 2 }), ...busy], { otherPRs: { 3: mergedPR(3), 4: mergedPR(4) } });
+  assert.match(run.result.body, /1,180 now \(5 skipped\), 1,240 in pull request number 4,/);
+});
+
+atest('run(): a down store or a down GitHub never crashes the run, and never reads as nothing to compare', async () => {
+  const noStore = await factRun([stored(5, 9000)], { earlierFails: true, otherPRs: { 5: mergedPR(5) } });
+  assert.match(noStore.result.body, /1,180 ran, 5 skipped\. Not compared: Felix could not read the earlier runs/);
+  const down = new Error('GitHub is down');
+  assert.match((await factRun([stored(5, 9000)], { otherPRs: down })).result.body, /Not compared: Felix could not read the earlier runs/);
+  assert.match((await factRun([stored(1, 1200, { head: 'older' })], { otherPRs: down })).result.body, /1,200 in an earlier run of this pull request/);
+  assert.strictEqual(noStore.result.verdict, (await factRun([])).result.verdict);
 });
 
 console.log('criteria written over several lines');

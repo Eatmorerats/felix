@@ -64,6 +64,35 @@ numbers (the criteria table below it is numbered to match), and the route paths 
 from the **base** branch's config, scrubbed and set in code. Criterion text, file names, test
 output and the judge's own words only appear further down, in the detail sections.
 
+### Where the time went, and how many tests ran
+
+Under those three lines the comment adds two facts, when it has them. Both are **information only**:
+neither changes the verdict, the required-to-pass list, the merge gate or what the AI judge is told.
+
+```
+- ⏱️ **Where the time went:** 3 min 53 s in total. Slowest: the project's own tests, 2 min 57 s (76%).
+- 🔢 **Tests run:** 1,240 ran, 5 skipped. No fewer than the 1,238 in pull request number 120, the last one merged with a count.
+```
+
+The first line is the whole run and its slowest step. The second is the total your test command
+printed. A passing run stays green when tests are deleted or switched off, so if fewer ran than in
+the higher of the last pull request merged into the same base branch (its final run) and this pull
+request's own earlier passing runs, the line becomes a flag:
+
+```
+- ⚠️ **Fewer tests ran:** 1,180 now (65 skipped), 1,240 in pull request number 120, the last one merged with a count. That is 60 fewer. Someone should confirm they were meant to go.
+```
+
+- Counting works for **vitest, jest and pytest**. Any other test command reads "not counted".
+- The number is printed by the code being checked, so this catches accidents, not a determined cheat.
+- A run whose tests did not pass is never compared: the failure is already reported.
+- A passing run that counted **0 tests** is always flagged, even with nothing to compare it with.
+- When earlier runs could not be read, the line says "Not compared". It never calls that a first run.
+- Work pushed straight to the base branch has no Felix run, so the comparison can lag until the next
+  merge. A command that runs the suite twice counts it twice.
+- Comparing needs the verdict store. Pre-flight has none, so it counts but never compares.
+- There is **no database change** to make. The count is stored inside the check results Felix already saves.
+
 ## Pipeline
 
 1. **Resolve PR** — metadata, changed files, diff, head/base SHA (`github.js`).

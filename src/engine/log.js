@@ -113,6 +113,45 @@ async function fetchPriorRuns({ repo, prNumber }, env = process.env) {
   }
 }
 
+/**
+ * Earlier test counts, for the "Fewer tests ran" line: this PR's own runs, and the runs on the
+ * given commits (the final commits of merged PRs), newest first. Best-effort like logVerdict,
+ * because the line is information only.
+ *
+ * The counts are read out of the stored tier1_results, so there is no column of their own.
+ */
+async function fetchEarlierTests({ repo, prNumber, headShas = [] }, env = process.env) {
+  const none = { available: false, own: [], onHeads: [] };
+  const supabase = client(env);
+  if (!supabase) return none;
+  const read = async (narrow) => {
+    const { data, error } = await narrow(supabase
+      .from('felix_verdicts')
+      .select('pr_number, head_sha, created_at, tier1_results')
+      .eq('repo', repo))
+      .order('created_at', { ascending: false })
+      .limit(100);
+    if (error) throw new Error(error.message);
+    const rows = [];
+    for (const r of data || []) {
+      const test = Array.isArray(r.tier1_results) && r.tier1_results.find((c) => c && c.name === 'test');
+      const ran = test && test.status === 'pass' && test.tests ? test.tests.ran : null;
+      if (Number.isInteger(ran) && ran >= 0) rows.push({ prNumber: r.pr_number, headSha: r.head_sha, ran });
+    }
+    return rows;
+  };
+  try {
+    return {
+      available: true,
+      own: await read((q) => q.eq('pr_number', prNumber)),
+      onHeads: headShas.length ? await read((q) => q.in('head_sha', headShas)) : [],
+    };
+  } catch (e) {
+    logger.warn(`fetchEarlierTests failed: ${e.message}`);
+    return none;
+  }
+}
+
 /** Record the post-merge outcome (clean | defect) on a PR's verdict rows. */
 async function recordOutcome({ repo, prNumber, outcome }, env = process.env) {
   const supabase = client(env);
@@ -161,4 +200,4 @@ async function fetchVerdicts({ repo } = {}, env = process.env) {
   }
 }
 
-module.exports = { logVerdict, recordOutcome, fetchVerdicts, fetchPriorRuns };
+module.exports = { logVerdict, recordOutcome, fetchVerdicts, fetchPriorRuns, fetchEarlierTests };

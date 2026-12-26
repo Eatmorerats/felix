@@ -97,6 +97,24 @@ function createGitHub(token, { apiBase = API_BASE } = {}) {
       throw new Error(`${owner}/${repo} has more open pull requests into ${base} than Felix will page through (${prs.length}+).`);
     },
 
+    /**
+     * The pull requests merged into one base branch most recently, newest merge first. GitHub can
+     * only sort by last update, so this reads on until it has enough merges or runs out.
+     */
+    async listMergedPRs(owner, repo, base, max = 10) {
+      const merged = [];
+      for (let page = 1; page <= 3; page++) {
+        const batch = await gh(`/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}&sort=updated&direction=desc&per_page=100&page=${page}`);
+        if (!batch) throw new Error(`Could not list merged pull requests for ${owner}/${repo} (not found, or no access).`);
+        merged.push(...batch.filter((pr) => pr && pr.merged_at));
+        if (batch.length < 100 || merged.length >= max) {
+          return merged.sort((a, b) => String(b.merged_at).localeCompare(String(a.merged_at))).slice(0, max);
+        }
+      }
+      // 300 closed pull requests and hardly a merge among them: say so, not "there are none".
+      throw new Error(`Found only ${merged.length} merged pull requests into ${base} in the last 300 closed.`);
+    },
+
     /** The latest check run of one name on a commit, or null when there is none. */
     async getCheckRun(owner, repo, sha, name) {
       const list = await gh(`/repos/${owner}/${repo}/commits/${sha}/check-runs?check_name=${encodeURIComponent(name)}&per_page=100`);

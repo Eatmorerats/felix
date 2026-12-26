@@ -14,6 +14,8 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const picomatch = require('picomatch');
 const { run, tail } = require('./util/exec');
+const { LABELS, createClock } = require('./timing');
+const { isSummaryLine, parseTestCount } = require('./test-count');
 const { buildCleanEnv } = require('./util/env');
 const { resolveWorkdir } = require('./config');
 const { wrapCommand, resolveIsolation } = require('./isolation');
@@ -116,7 +118,9 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
   }
   const finalCmd = wrapCommand(cmd, { isolation, cwd, network });
   logger.step('T1', `${name}: ${cmd}${isolation && isolation.mode === 'docker' ? ' [docker]' : ''}`);
-  const r = await run(finalCmd, { cwd, env, timeoutMs });
+  // Only the test row is counted. Its total is printed last, past what `output` keeps.
+  const counted = name === 'test';
+  const r = await run(finalCmd, { cwd, env, timeoutMs, ...(counted ? { keepLine: isSummaryLine } : {}) });
   const exited = r.code === 0 && !r.timedOut;
   const matched = !wanted || String(r.combined || '').includes(wanted);
   let detail;
@@ -131,6 +135,7 @@ async function runCheck({ name, hard, cmd, cwd, env, timeoutMs, isolation, netwo
     hard,
     detail,
     output: tail(r.combined, 4000),
+    ...(counted && !r.timedOut ? { tests: parseTestCount(r.keptLines) } : {}),
   };
 }
 
@@ -309,9 +314,11 @@ async function externalScanBoth(check, head, { repoRoot, files }) {
   };
 }
 
-async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false }) {
+async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, headSha, filesAll, secretsAtHead = false, clock = createClock() }) {
   const c = config.commands || {};
   const t = config.timeouts || {};
+  // A step with no command did not run, so it is not timed as if it had.
+  const timed = (label, cmd, step) => (cmd && cmd.trim() ? clock.time(label, step) : step());
   const isolation = resolveIsolation(config);
   // Changed-file paths from the GitHub API are REPO-ROOT-relative, but `cwd` has been
   // resolved through config.workdir. Joining them under a workdir points at a directory
@@ -355,19 +362,21 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   const secretsCfg = config.secrets || {};
   const head = secretsAtHead ? { repoPath, sha: headSha } : undefined;
   const externalScan = (secretsCfg.externalScan || '').trim();
-  if (externalScan) {
-    const check = {
-      name: 'secrets scan (external)', hard: true, cmd: externalScan, cwd, env,
-      timeoutMs: t.testMs || 600000, isolation, network: 'deny',
-    };
-    results.push(head
-      ? await externalScanBoth(check, { ...head, workdir: config.workdir }, { repoRoot: scanRoot, files: filesAll || files })
-      : await runCheck(check));
-    // Felix defers rather than double-gating (R4) — the external scanner is the gate.
-    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));
-  } else {
-    results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, head }));
-  }
+  await clock.time(LABELS.secrets, async () => {
+    if (externalScan) {
+      const check = {
+        name: 'secrets scan (external)', hard: true, cmd: externalScan, cwd, env,
+        timeoutMs: t.testMs || 600000, isolation, network: 'deny',
+      };
+      results.push(head
+        ? await externalScanBoth(check, { ...head, workdir: config.workdir }, { repoRoot: scanRoot, files: filesAll || files })
+        : await runCheck(check));
+      // Felix defers rather than double-gating (R4) — the external scanner is the gate.
+      results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, hard: false, head }));
+    } else {
+      results.push(scanSecrets({ cwd: scanRoot, files, secretsCfg, head }));
+    }
+  });
 
   // Where each targeted test file is in THIS tree: the newer base may have renamed it, and the
   // API still names it by its PR path. Resolved now, before any PR code can touch the repo.
@@ -387,10 +396,10 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   const targets = changed.map((file) => ({ file, at: inTree(file) ? file : moved.get(file) }));
 
   // Install is the only step allowed network access (to fetch dependencies).
-  const install = await runCheck({
+  const install = await timed(LABELS.install, c.install, () => runCheck({
     name: 'install', hard: true, cmd: c.install, cwd, env,
     timeoutMs: t.installMs || 300000, isolation, network: 'allow',
-  });
+  }));
   results.push(install);
 
   // If install failed there's no point running the rest — bail with skips.
@@ -408,20 +417,20 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   }
 
   if (c.preTest && c.preTest.trim()) {
-    results.push(await runCheck({ name: 'preTest', hard: true, cmd: c.preTest, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' }));
+    results.push(await clock.time(LABELS.preTest, () => runCheck({ name: 'preTest', hard: true, cmd: c.preTest, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' })));
   }
 
   // smoke.expect is now ASSERTED, not merely a switch that promotes the build to hard.
   // It is a wiring/liveness check, NOT a security control — the output it matches against
   // is produced by the code under review, so `echo "Listening on"` satisfies it.
   const smokeExpect = (config.smoke && config.smoke.expect) || '';
-  results.push(await runCheck({
+  results.push(await timed(LABELS.build, c.smoke, () => runCheck({
     name: 'build/smoke', hard: Boolean((smokeExpect && smokeExpect.trim()) || drivePlan),
     cmd: c.smoke, cwd, env, timeoutMs: (config.smoke && config.smoke.timeoutMs) || 60000, isolation, network: 'deny',
     expect: smokeExpect,
-  }));
+  })));
 
-  const testResult = await runCheck({ name: 'test', hard: true, cmd: c.test, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' });
+  const testResult = await timed(LABELS.test, c.test, () => runCheck({ name: 'test', hard: true, cmd: c.test, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' }));
   results.push(testResult);
 
   // CRAP (opt-in, soft): flag changed functions that are complex AND under-tested.
@@ -433,12 +442,12 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
     if (testResult.status !== 'pass') {
       results.push({ name: 'crap', tier: 1, status: 'skip', hard: false, detail: 'crap: tests did not pass — coverage would be meaningless, not scoring', output: '' });
     } else {
-      results.push(await runCrapCheck({
+      results.push(await clock.time(LABELS.crap, () => runCrapCheck({
         cwd, env, testCmd: c.test, files,
         threshold: config.crap.threshold,
         isolationMode: isolation.mode,
         run, timeoutMs: t.testMs || 600000,
-      }));
+      })));
     }
   }
 
@@ -448,27 +457,27 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
   // filesAll MUST be the FULL changed-file list — no fallback to the behavioral `files`
   // subset (a filtered list would miss renames and phantom-flag; runDepsCheck SKIPs on absence).
   if (config.deps && config.deps.enabled) {
-    results.push(await runDepsCheck({
+    results.push(await clock.time(LABELS.deps, () => runDepsCheck({
       repoPath, baseSha, headSha, filesAll, config, run,
       timeoutMs: config.deps.timeoutMs || 120000,
-    }));
+    })));
   }
 
   // Drive the running app (R1, opt-in): boot it and probe declared routes. These
   // are HARD checks — a 500/404/blank boot on a declared route → NOT VERIFIED.
   if (drivePlan) {
     logger.info(`drive: booting the app and probing ${drivePlan.routes.length} route(s)`);
-    const drive = await driveApp({ cwd, env, plan: drivePlan });
+    const drive = await clock.time(LABELS.drive, () => driveApp({ cwd, env, plan: drivePlan }));
     results.push(...drive.results);
   }
 
   // Tier 2 static signals (soft) — lint + typecheck feed the judge as extra
   // evidence but never gate the verdict on their own.
   if (c.lint && c.lint.trim()) {
-    results.push(await runCheck({ name: 'lint', hard: false, cmd: c.lint, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' }));
+    results.push(await clock.time(LABELS.lint, () => runCheck({ name: 'lint', hard: false, cmd: c.lint, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' })));
   }
   if (c.typecheck && c.typecheck.trim()) {
-    results.push(await runCheck({ name: 'typecheck', hard: false, cmd: c.typecheck, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' }));
+    results.push(await clock.time(LABELS.typecheck, () => runCheck({ name: 'typecheck', hard: false, cmd: c.typecheck, cwd, env, timeoutMs: t.testMs || 600000, isolation, network: 'deny' })));
   }
 
   // Targeted re-run of changed test files (soft, fast signal).
@@ -481,10 +490,10 @@ async function runTier1({ cwd, repoRoot, env, config, files, repoPath, baseSha, 
         });
         continue;
       }
-      results.push(await runCheck({
+      results.push(await clock.time(LABELS.testOne, () => runCheck({
         name: `testOne: ${file}`, hard: false,
         cmd: subst(c.testOne, at), cwd, env, timeoutMs: t.testOneMs || 180000, isolation, network: 'deny',
-      }));
+      })));
     }
   }
 

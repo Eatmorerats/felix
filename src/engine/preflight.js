@@ -66,7 +66,9 @@ const { run: execRun } = require('./util/exec');
 const { buildCleanEnv } = require('./util/env');
 const { createJudge } = require('./judge');
 const { compose, CAUSES } = require('./verdict');
-const { render } = require('./comment');
+const { render, runFacts } = require('./comment');
+const { LABELS, createClock } = require('./timing');
+const { compareTests } = require('./test-count');
 const { preloadOptional, armModuleLock } = require('./preload');
 
 /** Where criteria live when the caller does not say. Conventional, and gitignore-able. */
@@ -575,7 +577,7 @@ function haltResult({ session, snap, started, warnings, criteriaPath }) {
     snapshot: { sha: snap.sha, tree: snap.tree, headSha: snap.headSha, dirty: snap.dirty, untracked: snap.untracked },
     base: { ref: null, source: 'not resolved — the loop halted first', sha: null },
     warnings,
-    spec: null, tier1: [], tier3: null, files: [], configSource: null, detected: null,
+    spec: null, tier1: [], tier3: null, files: [], configSource: null, detected: null, timings: [], testComparison: null,
     meta: { version, headSha: snap.sha, dryRun: true, repo: '(local pre-flight)', durationMs: Date.now() - started },
     body: `## Felix pre-flight — loop halted\n\n${session.reason}\n`,
   };
@@ -617,7 +619,7 @@ function driftResult({ session, snap, started, warnings, criteria, pin, spec, ba
     snapshot: { sha: snap.sha, tree: snap.tree, headSha: snap.headSha, dirty: snap.dirty, untracked: snap.untracked },
     base: { ref: base.ref, source: base.source, sha: diffFrom },
     warnings,
-    spec, tier1: [], tier3: null, files, configSource, detected,
+    spec, tier1: [], tier3: null, files, configSource, detected, timings: [], testComparison: null,
     meta: { version, headSha: snap.sha, baseSha: diffFrom, dryRun: true, repo: '(local pre-flight)', durationMs: Date.now() - started },
     body: `## Felix pre-flight — NOT VERIFIED (spec_changed)\n\n${required[0]}\n`,
   };
@@ -775,19 +777,20 @@ async function runPreflight(opts = {}) {
   let installFailed = false;
   let tier3 = null;
   const judgeStatus = { configured: Boolean(judgeEnv.OPENAI_API_KEY), error: null, attempted: false, fork: false };
+  const clock = createClock();
   preloadOptional();
   armModuleLock();
 
   try {
     // rootDir outside the repo — see scratchDirFor. The worktree still shares the repo's object
     // store (that is what makes `git worktree add` cheap); only the checkout location moves.
-    sandbox = await createLocalSandbox({ repoPath: repoRoot, sha: snap.sha, rootDir: scratchDirFor(repoRoot) });
+    sandbox = await clock.time(LABELS.sandbox, () => createLocalSandbox({ repoPath: repoRoot, sha: snap.sha, rootDir: scratchDirFor(repoRoot) }));
     const cwd = resolveWorkdir(sandbox.dir, config.workdir);
 
     logger.step(6, 'running Tier 1 checks');
     const t1 = await runTier1({
       cwd, repoRoot: sandbox.dir, env: sandbox.cleanEnv, config, files: triage.behavioral,
-      repoPath: repoRoot, baseSha: diffFrom, headSha: snap.sha, filesAll: files,
+      repoPath: repoRoot, baseSha: diffFrom, headSha: snap.sha, filesAll: files, clock,
     });
     tier1 = t1.results;
     installFailed = t1.installFailed;
@@ -813,7 +816,7 @@ async function runPreflight(opts = {}) {
         guard.charge();
         judgeStatus.attempted = true;
         try {
-          tier3 = await judge({ prTitle: '(pre-flight)', criteria: spec.criteria, diff, tier1 });
+          tier3 = await clock.time(LABELS.judge, () => judge({ prTitle: '(pre-flight)', criteria: spec.criteria, diff, tier1 }));
         } catch (e) {
           logger.warn(`judge error: ${e.message}`);
           judgeStatus.error = e.message;
@@ -862,7 +865,11 @@ async function runPreflight(opts = {}) {
     prTitle: '(pre-flight)',
     durationMs: Date.now() - started,
   };
+  // No store here, so there is never an earlier count to compare with.
+  const timings = clock.entries();
+  const testComparison = compareTests({ row: tier1.find((c) => c && c.name === 'test'), earlier: [] });
   const body = render({
+    timings, testComparison,
     verdict: verdictObj.verdict, cause: verdictObj.cause, spec, tier1, tier3,
     required_to_pass: verdictObj.required_to_pass, meta,
     note: verdictObj.verdict === 'SKIPPED' ? verdictObj.reason : undefined,
@@ -896,7 +903,7 @@ async function runPreflight(opts = {}) {
     snapshot: { sha: snap.sha, tree: snap.tree, headSha: snap.headSha, dirty: snap.dirty, untracked: snap.untracked },
     base: { ref: base.ref, source: base.source, sha: diffFrom },
     warnings,
-    spec, tier1, tier3, files, configSource, detected, meta, body,
+    spec, tier1, tier3, files, configSource, detected, meta, body, timings, testComparison,
   };
 }
 
@@ -929,6 +936,16 @@ function formatPreflight(result) {
   if (result.fingerprint) {
     lines.push(`fingerprint ${result.fingerprint.slice(0, 12)}`);
     lines.push('           ↳ the PR description must produce this same hash, or CI grades a different spec.');
+  }
+
+  const facts = runFacts({
+    verdict: result.verdict, tier1: result.tier1, timings: result.timings,
+    totalMs: result.meta && result.meta.durationMs, testComparison: result.testComparison,
+  });
+  if (facts.time) lines.push(`time       ⏱️ ${facts.time}`);
+  for (const t of facts.tests) {
+    const plain = t.replace('**Tests run:** ', '🔢 ').replace(/\*\*/g, '');
+    lines.push(`tests      ${plain}`);
   }
 
   if (result.required_to_pass && result.required_to_pass.length) {
