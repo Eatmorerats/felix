@@ -17,7 +17,7 @@ bad PR**, and it can't currently be proven because **its measurement loop is dar
 Three things I found that matter more than the polish:
 
 1. 🔴 **The calibration table doesn't exist.** `felix_verdicts` was never created in the
-   SamPulse Supabase — the schema was never applied. So every verdict Felix has ever
+   Supabase project — the schema was never applied. So every verdict Felix has ever
    produced lives **only** as a PR comment; the Phase-3 precision/recall loop has **zero
    rows**, and **no post-merge outcome has ever been recorded**. The whole "learn from
    real outcomes" investment is switched off.
@@ -32,7 +32,7 @@ Three things I found that matter more than the polish:
 **My recommendation in one line:** before spending on fidelity (drive-the-app, second
 judge), spend **half a session lighting up ground truth** (apply the schema + build a
 small known-good / known-**bad** fixture set) so every later improvement is *measurable* —
-then do your caveat (a) "drive the app," because for PayCare it's the biggest real gap.
+then do your caveat (a) "drive the app," because for a web app it's the biggest real gap.
 
 **Compute for this session:** `[Opus 4.8 · High]` main synthesis · `[Sonnet · Med ×3]`
 parallel web research (judge reliability / web-drive-in-CI / secrets-tool line-drawing).
@@ -78,7 +78,7 @@ cross-family model "does the running result satisfy what a human asked for?" Tha
 genuinely complementary to CodeRabbit (which reasons over the diff text) — the two catch
 different bug classes.
 
-- **Biggest value → PayCare and any web target.** "Tests pass but the page is actually
+- **Biggest value → web apps, and any web target.** "Tests pass but the page is actually
   broken" is exactly the gap Felix is *supposed* to close but currently doesn't (see R1).
   Once it can drive a running app, it becomes a real safety net, not a criteria-checker.
 - **Real side-benefit → the acceptance-criteria discipline.** Felix only verifies against
@@ -139,7 +139,7 @@ Priority labels use **words + icons** (not colour): 🔴 **DO FIRST** · 🟡 **
 | # | Item | Priority | Effort | Benefit | Depends on |
 | --- | --- | --- | --- | --- | --- |
 | **R0** | Light up ground truth (schema + fixtures) | 🔴 DO FIRST | ~1 | **Unblocks measuring everything else** | — |
-| **R1** | Caveat (a): drive the running app | 🟡 HIGH | 2–4 | High for web (PayCare) | R0 to prove it |
+| **R1** | Caveat (a): drive the running app | 🟡 HIGH | 2–4 | High for web apps | R0 to prove it |
 | **R2** | Caveat (c): a *real* second opinion | 🟢 MEDIUM | 1–2 | Medium–High | R0 to prove it |
 | **R3** | Caveat (b): make mapping earn its place | ⚪ LOW | 0.5–1 | Low | — |
 | **R4** | Secrets: keep + document + defer | 🟢 MEDIUM | 0.5–1 | Scope clarity | — |
@@ -153,7 +153,7 @@ Priority labels use **words + icons** (not colour): 🔴 **DO FIRST** · 🟡 **
 whether Felix currently catches anything. Right now it measures nothing.
 
 **Do:**
-1. Apply `sql/felix-schema.sql` + `sql/felix-calibration-schema.sql` to the SamPulse
+1. Apply `sql/felix-schema.sql` + `sql/felix-calibration-schema.sql` to the owner's
    Supabase (the table is missing → verdict logging has been silently no-op'ing in CI). ~15 min.
 2. **Build a tiny fixture corpus of known-BAD PRs** — the missing piece. Take 4–5 real
    merged PRs (known-good) and author 4–5 deliberately broken variants: a missing import, a
@@ -170,7 +170,7 @@ it helps" into "we measured it." Also the honest answer to "how is Felix perform
 ### R1 — Caveat (a): drive the running app 🟡 _(your #1; the biggest real gap)_
 
 **The hole, precisely:** `tier1` runs install → build → test, but the "smoke" build is
-**soft** (SamPulse's config sets `smoke.expect: ""`, so a build failure doesn't even gate),
+**soft** (one adopter's config sets `smoke.expect: ""`, so a build failure doesn't even gate),
 and the judge only ever reads **diff + test text**. Nothing boots the app. Research confirms
 your burned lessons: `vite build` catches a **missing file**, but a missing *named export*,
 a broken dynamic-import route, or a runtime blank-page crash **only surface on an actual page
@@ -195,8 +195,8 @@ the real integration is broken.
   yet.**
 
 **Recommendation:** build **A**, gated behind opt-in config so non-web repos (sampulse
-itself) are unaffected. Add **B** for PayCare specifically once A proves out. Skip **C**.
-**Benefit:** HIGH for PayCare, LOW for pure-logic repos — hence opt-in.
+itself) are unaffected. Add **B** for web apps specifically once A proves out. Skip **C**.
+**Benefit:** HIGH for web apps, LOW for pure-logic repos — hence opt-in.
 
 ---
 
@@ -268,11 +268,11 @@ The research **validated every choice you made** in PR #13:
 
 **Recommendation:** (1) **document the gap** in the README (Felix's scan is a *changed-files
 backstop*, not an authoritative repo scanner). (2) Add an **opt-in hook** so security-
-sensitive repos (PayCare) can run gitleaks or trufflehog-with-verification-off as the
+sensitive repos (web apps) can run gitleaks or trufflehog-with-verification-off as the
 authoritative gate and have Felix defer. (3) **Do not** build verification into Felix. Optional
 nano-tune: only apply the placeholder-veto when the placeholder token is a large fraction of
 the value (shrinks the FN hole slightly) — low priority. **Effort:** LOW. **Benefit:**
-Medium (scope clarity + a real path for PayCare).
+Medium (scope clarity + a real path for web apps).
 
 ---
 
@@ -288,12 +288,12 @@ the duplicated Supabase client in `log.js`; commit the lockfile bump. **Effort:*
 
 1. **R0 — ground truth** (half-session). Non-negotiable foundation; makes the rest measurable.
 2. **R1(A) — drive the app** (hard-gate build + boot + route check), opt-in. Your #1, biggest
-   real gap, immediately useful to PayCare.
+   real gap, immediately useful to web apps.
 3. **R2 — cross-vendor + adversarial judge** (reuse #11's plumbing, swap vendor, add refute).
    Now provable thanks to R0.
 4. **R4 — secrets docs + opt-in gitleaks hook.** Cheap, closes the scope question honestly.
 5. **R5 — housekeeping.** Fold into whichever PR touches those files.
-6. **R1(B) — Playwright smoke for PayCare**, once A proves out.
+6. **R1(B) — Playwright smoke for web apps**, once A proves out.
 7. **R3 — mapping**, only if R0 shows it matters. Otherwise leave it.
 
 **What to do with open PR #11:** don't merge as-is. Either close it in favour of the R2
