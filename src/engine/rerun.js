@@ -91,6 +91,7 @@ function filesAt(root, sha, { all = false, only } = {}) {
 }
 
 // ── Which files are tests ────────────────────────────────────────────────────────────────────
+const USUAL_TESTS = '**/*.{test,spec}.*';
 const TEST_DIRS = /(^|\/)(tests?|__tests__|specs?|__snapshots__|__mocks__|mocks|__fixtures__|fixtures)\//i;
 const TEST_SETUP = /(^|\/)(conftest\.py|(jest|vitest)\.setup\.[^/]+|setupTests\.[^/]+|test-(setup|utils)\.[^/]+)$/;
 
@@ -98,11 +99,15 @@ const TEST_SETUP = /(^|\/)(conftest\.py|(jest|vitest)\.setup\.[^/]+|setupTests\.
  * A matcher for test files, from the BASE branch's file pattern, never the pull request's. One that
  * also matches ordinary source is dropped: Rust's is "every .rs file", and rolling THOSE back would
  * test the old program with the old tests and always pass.
+ *
+ * The usual test names always count as well. A repo may keep its pattern narrow because it also picks
+ * the files `testOne` is given, and an edited test outside it would otherwise go unmentioned.
  */
 function testMatcher(pattern) {
-  const m = picomatch(pattern || '**/*.{test,spec}.*');
+  const usual = picomatch(USUAL_TESTS);
+  const m = picomatch(pattern || USUAL_TESTS);
   const all = ['src/lib.rs', 'src/index.js', 'src/index.ts', 'src/main.py', 'main.go'].some((f) => m(f));
-  return (file) => !all && m(file);
+  return (file) => usual(file) || (!all && m(file));
 }
 
 /** A test, or something tests lean on: a helper, a fixture, a snapshot, a setup file. */

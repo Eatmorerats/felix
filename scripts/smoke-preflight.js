@@ -253,9 +253,8 @@ const repo = (o) => { const d = makeRepo(o); dirs.push(d); return d; };
       [path.join(__dirname, '..', 'bin', 'felix.js'), 'preflight', '--repo-path', cliDir, '--json', ...extra],
       { encoding: 'utf8', cwd: cliDir }
     );
-    // The logger writes progress to stdout too, so `--json` output is the pretty-printed object at
-    // the end. Anchor on `\n{\n` — column-zero brace — rather than the first `{` anywhere.
-    const cliJson = (r) => JSON.parse(r.stdout.slice(r.stdout.lastIndexOf('\n{\n') + 1));
+    // With `--json`, stdout is the JSON alone; progress goes to stderr.
+    const cliJson = (r) => JSON.parse(r.stdout);
     fs.writeFileSync(path.join(cliDir, 'index.js'), 'module.exports = () => "cli-1";\n');
     const c1 = cli(['--loop', '--max-attempts', '2']);
     const j1 = cliJson(c1);
