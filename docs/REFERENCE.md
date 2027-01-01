@@ -195,7 +195,7 @@ node bin/felix.js preflight --json
 
 Exit codes match the PR path (`0` clean · `1` NOT VERIFIED · `2` INSUFFICIENT · `3` error), plus
 `4` for a refused loop attempt. Whether a failure is worth **retrying** is a separate field,
-`retryable`, in `--json`.
+`retryable`, in `--json`. With `--json`, stdout holds only the JSON; progress lines go to stderr.
 
 ### The loop
 
@@ -895,7 +895,8 @@ Felix runs the tests a pull request ships. So a change that breaks something, an
 deletes or switches off the test that would have caught it, comes out green. When a PR touches
 existing test files, their helpers, mocks, fixtures or snapshots, or the command that runs the tests,
 Felix also runs the tests **as they were on the base branch** against the new code and adds an
-`old tests` row.
+`old tests` row. Which files are tests comes from the base branch's `test.filePattern`, and files named
+`*.test.*` or `*.spec.*` always count, even when that pattern leaves them out.
 
 If the old tests fail, that is **right when the behaviour was meant to change and a warning sign
 when it was not**. No program can tell those apart, so the row asks a person and never changes the

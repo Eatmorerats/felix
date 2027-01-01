@@ -43,8 +43,10 @@ The drill has only been run on Windows. The test suite runs on GitHub as well.
 
 ## Next, in order
 
-1. One trial of this version on a real pull request, run locally with `preflight --json`: is it right, is it
-   noisy, how long does it take?
+1. Done 2026-12-31: a trial on a real pull request, run locally with `preflight --json`, without the AI judge.
+   Same answer as `v1`, no false alarms from Felix, and about the same time. It found two faults: the old-tests
+   check stayed silent when `test.filePattern` was narrower than the tests, and `--json` was mixed with
+   progress lines. Still not tried: this version with the real AI judge.
 2. With the owner's yes, move `v1`. Open pull requests whose criteria wrap over several lines will show
    `spec_changed` once.
 3. Turn planted bugs on in one project, chosen by the owner.

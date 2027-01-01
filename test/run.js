@@ -5263,6 +5263,18 @@ atest('resolveBrowserNeed: a PR cannot switch the install on, because only the b
   assert.ok(!/repoPath|process\.cwd|readFileSync|existsSync/.test(src), 'browser-need.js must never look at the local checkout');
   assert.ok(/baseConfigFetcher/.test(src) && /resolvePolicy/.test(src));
 });
+atest('felix preflight --json: stdout is the JSON and nothing else; without it, progress stays on stdout', async () => {
+  const { spawnSync } = require('child_process');
+  const fx = changedRepo({ 'src/pay.js': WRONG_TAX });
+  const cli = (...extra) => spawnSync(process.execPath, [path.join(__dirname, '..', 'bin', 'felix.js'), 'preflight', '--repo-path', fx.dir, '--base', fx.oldSha, ...extra], {
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: process.env.HOME }, encoding: 'utf8',
+  });
+  const json = cli('--json');
+  assert.ok(JSON.parse(json.stdout).verdict, json.stderr);
+  assert.match(json.stderr, /^\[FELIX\] /m);
+  assert.match(cli().stdout, /^\[FELIX\] /m);
+  fs.rmSync(fx.dir, { recursive: true, force: true });
+});
 atest('felix needs-browser: an API failure writes needed=false, warns, and exits 0', async () => {
   const { spawnSync } = require('child_process');
   const out = path.join(tmpdir(), 'gh-output');
@@ -6257,6 +6269,22 @@ atest('OLD TESTS — narrowing which files count as tests does not hide an edite
   assert.match(old.detail, /Files: `checks\/pay\.check\.js`$/);
 });
 
+atest('OLD TESTS — an edited test the base pattern leaves out is still checked', async () => {
+  const config = JSON.stringify({ commands: RERUN_CMDS, test: { filePattern: 'nothing/**' } });
+  const { old } = await rerunTier1(
+    { 'src/pay.js': WRONG_TAX, 'src/pay.test.js': 'module.exports = 6;\n' },
+    {
+      before: {
+        'src/pay.test.js': 'module.exports = 4;\n',
+        'test/pay.test.js': "require('./helper').same(require('../src/pay').tax(2), require('../src/pay.test'));\n",
+        'felix.config.json': config,
+      },
+    },
+  );
+  assert.strictEqual(old.status, 'fail');
+  assert.match(old.detail, /Files: `src\/pay\.test\.js`$/);
+});
+
 atest('OLD TESTS — more tests in an existing file pass in their old form, and tests the PR added are put aside', async () => {
   const { old } = await rerunTier1({
     'test/pay.test.js': `${RERUN_FILES['test/pay.test.js']}require('./helper').same(require('../src/pay').tax(3), 6);\n`,
@@ -6437,6 +6465,9 @@ test('OLD TESTS — which files count as tests; a pattern that matches all sourc
   }
   for (const f of ['src/testing.js', 'latest/x.js', 'src/contest.py', 'test.js']) assert.ok(!inTestTree(f, isTest), f);
   assert.strictEqual(testMatcher('**/*.rs')('src/pay.rs'), false, "Rust's pattern would roll back the program itself");
+  const narrow = testMatcher('checks/**');
+  assert.ok(narrow('checks/pay.js') && narrow('src/a.test.mjs') && narrow('src/a.spec.ts'), 'usual names count beside the pattern');
+  assert.ok(!narrow('src/pay.js'));
 });
 
 const PLANT_ON = { config: { plantedBugs: { enabled: true, maxBugs: 4 } } };

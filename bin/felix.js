@@ -8,7 +8,7 @@
  *   --post                 post/update the verdict comment (implies not dry-run)
  *   --dry-run              compute + print only (default)
  *   --repo-path <dir>      local git checkout for config + sandbox (default: cwd)
- *   --json                 print the full result object as JSON
+ *   --json                 print the full result object as JSON (progress goes to stderr)
  *   -h, --help
  *
  * Env (see .env.example): GITHUB_TOKEN, OPENAI_API_KEY, FELIX_JUDGE_*,
@@ -223,6 +223,7 @@ async function cmdScanOutcomes(args) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.json) logger.toStderr();
   if (args.help || !args._.length) {
     console.log(HELP);
     process.exit(args.help ? 0 : 1);
