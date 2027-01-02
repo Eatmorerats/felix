@@ -176,7 +176,7 @@
         <summary>github.js — PR + issue read, comment upsert</summary>
         <div class="dc">
           <ul>
-            <li>Plain <code>fetch</code> against <code>api.github.com</code> with <code>Authorization: Bearer ${GITHUB_TOKEN}</code> and a <code>User-Agent</code> — same shape as <code>sampulse/integrations/github.js</code>.</li>
+            <li>Plain <code>fetch</code> against <code>api.github.com</code> with <code>Authorization: Bearer ${GITHUB_TOKEN}</code> and a <code>User-Agent</code> — same shape as the GitHub helper in the first project that used Felix.</li>
             <li><code>getPR(owner,repo,n)</code>, <code>getFiles()</code>, <code>getDiff()</code> (<code>Accept: application/vnd.github.v3.diff</code>), <code>getIssue()</code>.</li>
             <li><code>upsertComment()</code> — finds an existing comment by a hidden marker (<code>&lt;!-- felix-verdict --&gt;</code>) and PATCHes it, else POSTs. Write only when <code>FELIX_POST_COMMENT=true</code> and not dry-run.</li>
             <li>Handles 403 rate-limit + 404 gracefully (return null), mirroring existing helper.</li>
@@ -264,10 +264,10 @@
     <h2><span class="num">5</span> CLI surface</h2>
     <div class="body">
       <pre><code># dry-run a PR (default): compute + print, never comment
-node bin/felix.js Eatmorerats/sampulse#42
+node bin/felix.js owner/repo#42
 
 # post/update the verdict comment on the PR
-node bin/felix.js Eatmorerats/sampulse#42 --post
+node bin/felix.js owner/repo#42 --post
 
 # point at a target repo checkout for config + sandbox
 node bin/felix.js owner/repo#7 --repo-path /path/to/clone</code></pre>

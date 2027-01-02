@@ -1,0 +1,32 @@
+name: Felix did not run, or crashed
+description: An error, a setup problem or a missing comment
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: This page is public. Leave out keys, private code and anything you can't share.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The error
+      description: The last lines of the Felix step. Check them for anything private first.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Felix version
+      description: The version or commit after `Eatmorerats/felix@` in your workflow.
+      placeholder: v1
+    validations:
+      required: true
+  - type: dropdown
+    id: project
+    attributes:
+      label: Kind of project
+      options: [Node or TypeScript, Python, Go, Rust, Something else]

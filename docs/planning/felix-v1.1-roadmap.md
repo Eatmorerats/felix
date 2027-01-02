@@ -113,8 +113,8 @@ AI-friendly code.** Keep the pattern.
   entropy-gate comment, the `MAX_DIFF_CHARS` note, the fork-secret reasoning). This is what
   makes it AI- and newcomer-legible.
 - **Almost no duplication.** The one real copy is `github.js` mirroring
-  `sampulse/integrations/github.js` — and that's *justified*: Felix is meant to be
-  standalone/repo-agnostic and can't depend on sampulse internals.
+  the first host project's GitHub helper — and that's *justified*: Felix is meant to be
+  standalone/repo-agnostic and can't depend on that project's internals.
 
 **Small drift worth a cleanup pass (this is R5, cheap):**
 
@@ -194,8 +194,8 @@ the real integration is broken.
   you're back to mocks. Effort high, medium-high flakiness/maintenance. **Not recommended
   yet.**
 
-**Recommendation:** build **A**, gated behind opt-in config so non-web repos (sampulse
-itself) are unaffected. Add **B** for web apps specifically once A proves out. Skip **C**.
+**Recommendation:** build **A**, gated behind opt-in config so non-web repos (the first
+host project itself) are unaffected. Add **B** for web apps specifically once A proves out. Skip **C**.
 **Benefit:** HIGH for web apps, LOW for pure-logic repos — hence opt-in.
 
 ---

@@ -1,0 +1,48 @@
+name: Felix got a verdict wrong
+description: It passed something broken, or failed something that was fine
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: This page is public. Leave out keys, private code and anything you can't share.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What went wrong?
+      options:
+        - It passed something that was broken
+        - It failed something that was fine
+        - It said it could not tell, but it should have
+    validations:
+      required: true
+  - type: textarea
+    id: criterion
+    attributes:
+      label: The acceptance criterion
+      description: The exact words, or a version you can share.
+    validations:
+      required: true
+  - type: textarea
+    id: truth
+    attributes:
+      label: What was really true, and how do you know?
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: What Felix's comment said
+      description: Paste the part that was wrong, or link to the pull request if it is public.
+  - type: input
+    id: version
+    attributes:
+      label: Felix version
+      description: The version or commit after `Eatmorerats/felix@` in your workflow.
+      placeholder: v1
+    validations:
+      required: true
+  - type: input
+    id: judge
+    attributes:
+      label: AI judge
+      placeholder: OpenAI, Gemini or both

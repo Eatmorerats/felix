@@ -17,10 +17,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
     paths-ignore: ['**/*.md', 'docs/**', '**/*.txt']
-  # Every merge into a base branch can make an earlier Felix run out of date. List every branch
-  # your PRs target; the base-sentinel job below handles these pushes.
-  push:
-    branches: [main]
+  # NOT IN v1 YET: turn this on together with the base-sentinel job at the bottom of this file.
+  # push:
+  #   branches: [main]   # every branch your PRs target
 
 permissions:
   contents: read
@@ -55,17 +54,21 @@ jobs:
           supabase-url: ${{ secrets.SUPABASE_URL }}
           supabase-service-role-key: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
-  # Fails the "Felix base" check on open PRs tested against an older tip of the pushed branch.
-  # No checkout, no install, no judge. To enforce, mark "Felix base" Required as well.
-  # Needs a Felix release that has `mode: base-sentinel`.
-  base-sentinel:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: write
-    steps:
-      - uses: Eatmorerats/felix@v1   # pin a tag — @main changes under you
-        with:
-          mode: base-sentinel
+  # NOT IN v1 YET. On v1 this job fails on every push, so it stays commented out until a release
+  # has `mode: base-sentinel` (see CHANGELOG.md). Uncomment it together with the `push` trigger above.
+  #
+  # Every merge into a base branch can make an earlier Felix run out of date. This fails the
+  # "Felix base" check on open PRs tested against an older tip of the pushed branch. No checkout,
+  # no install, no judge. To enforce, mark "Felix base" Required as well.
+  #
+  # base-sentinel:
+  #   if: github.event_name == 'push'
+  #   runs-on: ubuntu-latest
+  #   permissions:
+  #     contents: read
+  #     pull-requests: read
+  #     checks: write
+  #   steps:
+  #     - uses: Eatmorerats/felix@v1
+  #       with:
+  #         mode: base-sentinel
