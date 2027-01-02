@@ -51,7 +51,7 @@ The drill has only been run on Windows. The test suite runs on GitHub as well.
    `spec_changed` once.
 3. Turn planted bugs on in one project, chosen by the owner.
 4. Run the drill with a real AI judge. This needs a judge key, which must not be an Anthropic one.
-5. The bigger plan is in [autonomous-verification-plan.md](./autonomous-verification-plan.md). Still missing
+5. The bigger plan is in [planning/autonomous-verification-plan.md](./planning/autonomous-verification-plan.md). Still missing
    from it: the four locks, the outside answer key, the fail-first check and the lanes.
 
 Smaller ideas: a Windows job in CI, and stopping a Docker container that outlives its time limit.

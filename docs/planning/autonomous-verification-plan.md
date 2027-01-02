@@ -1,6 +1,6 @@
 # Verification without a code reader
 
-_Plan v2, 2026-12-19. What has been built since is in [HANDOFF.md](./HANDOFF.md). It sits on top of
+_Plan v2, 2026-12-19. What has been built since is in [HANDOFF.md](../HANDOFF.md). It sits on top of
 [felix-v1.2-roadmap.md](./felix-v1.2-roadmap.md). Version 1 was attacked by a second AI model and
 rejected; [what changed](#what-version-1-got-wrong) is at the end._
 

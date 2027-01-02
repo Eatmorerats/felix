@@ -1,0 +1,15 @@
+name: Suggest something
+description: An idea for what Felix should check or explain better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What goes wrong for you today?
+      description: The problem helps more than the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?

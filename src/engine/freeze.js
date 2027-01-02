@@ -29,7 +29,7 @@ const DEFAULT_FREEZE = {
   // one-sided 95% upper bound on the per-roll false-green rate = 0.498%. The bar for a cap of 10
   // is 1-(1-0.05)^(1/10) = 0.5116%, so it clears — and it clears under the union bound too
   // (10 x 0.498% = 4.98% < 5%), which holds without assuming the rolls are independent.
-  // Record: variance-2026-08-openai-solo.json.
+  // Record: measurements/variance-2026-08-openai-solo.json.
   //
   // Two scope limits that keep this from being more than it is:
   //  - It is ONE case, and a decisively-unmet one. The cap exists for BORDERLINE cases, where the

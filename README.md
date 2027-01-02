@@ -35,6 +35,7 @@ A comment on the pull request that keeps proof and opinion apart:
 > - ⚠️ **Not checked:** page `/` was not opened in a browser.
 
 This layout is on `main`. The `v1` release runs the core checks and shows them as tables instead.
+The [change list](CHANGELOG.md#not-released-yet) says what else is waiting, and how to try it early.
 
 | Verdict | What it means |
 | --- | --- |
@@ -119,7 +120,9 @@ Felix is a second reviewer, not a replacement for one. These numbers were measur
 | Open the app and click through it | [Driving the app](docs/REFERENCE.md#driving-the-app-opt-in) and [flows](docs/REFERENCE.md#interaction-flows-opt-in) |
 | Make Felix a required check | [Configuration](docs/REFERENCE.md#configuration) |
 | Handle very large pull requests | [Large PRs and rate limits](docs/REFERENCE.md#large-prs-and-rate-limits) |
-| Work on Felix itself | [Architecture](docs/REFERENCE.md#architecture-at-a-glance) and [tests](docs/REFERENCE.md#tests) |
+| See what changed, and what is coming in the next release | [Change list](CHANGELOG.md) |
+| Report a wrong verdict, or work on Felix itself | [Contributing](CONTRIBUTING.md) |
+| Report a security problem privately | [Security](SECURITY.md) |
 
 The reference describes the `main` branch, which can be ahead of the `v1` release.
 

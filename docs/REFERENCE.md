@@ -331,6 +331,9 @@ To run Felix on this repo's own PRs, add a `.github/workflows/felix.yml` — see
 
 ## The "Felix base" check: was this tested against today's code?
 
+> **Not in `v1` yet.** This check is on `main` only. Adding the `base-sentinel` job while pinned to `@v1` makes
+> that job fail on every push. See the [change list](../CHANGELOG.md).
+
 Felix installs and tests your PR **merged with the base branch as it is at that moment**, not the
 PR on its own. If the two do not merge cleanly, the verdict is INSUFFICIENT EVIDENCE, none of the
 PR's code runs, and you are told to merge the base branch into the PR.
@@ -361,7 +364,7 @@ jobs:
   base-sentinel:
     runs-on: ubuntu-latest
     steps:
-      - uses: Eatmorerats/felix@v1
+      - uses: Eatmorerats/felix@<full commit id from main>   # not in v1 yet
         with:
           mode: base-sentinel
 ```
@@ -518,7 +521,7 @@ through the real OpenAI seat at temperature 0: **600 valid rolls, 0 errors, ZERO
 Exact Clopper-Pearson one-sided 95% upper bound on the per-roll false-green rate: **0.498%**. The
 bar for a cap of 10 at a 5% ceiling is 0.5116%, so it clears — and it clears under the **union
 bound** as well (10 × 0.498% = 4.98% < 5%), which needs no independence assumption between rolls.
-Record: `variance-2026-08-openai-solo.json`.
+Record: `measurements/variance-2026-08-openai-solo.json`.
 
 What that does **not** license, and the distinction is the whole point:
 
@@ -532,8 +535,8 @@ What that does **not** license, and the distinction is the whole point:
   distinct judge texts**. Had the outputs been byte-identical the bound would have been fiction —
   one computation replayed 600 times, not 600 draws. ⚠️ Be precise about what is evidence for what:
   the `textDigest` field **postdates the 600-roll run**, so all 600 digests in
-  `variance-2026-08-openai-solo.json` are `null`. The diversity evidence comes from
-  `variance-diversity-probe.json` — same case, same seat, same day, but a *different run*. Future
+  `measurements/variance-2026-08-openai-solo.json` are `null`. The diversity evidence comes from
+  `measurements/variance-diversity-probe.json` — same case, same seat, same day, but a *different run*. Future
   records carry digests inline, so this is checkable rather than assumed from then on.
 - **Nothing moved at all — including the criterion authored to be arguable.** All four criteria
   came back **600/600 stable**, the fixed-window "arguable" one ruled MET on every single roll.
@@ -610,7 +613,7 @@ Both numbers are k=30 on **unfrozen candidates**, which is calibration, not meas
 which fixture is worth spending a full run on, nothing more. `subtle-cache` was then frozen and
 run at full power; see the next section for the number that can actually be quoted.
 
-Records: `calib-subtle-path.json`, `calib-subtle-cache.json` (both stamped `candidate: true`).
+Records: `measurements/calib-subtle-path.json`, `measurements/calib-subtle-cache.json` (both stamped `candidate: true`).
 `subtle-path` is **still a candidate** — 0/30 says only "≤ 9.5%", which is not a result, and it has
 never been spent against.
 
@@ -627,15 +630,15 @@ frozen and non-writable), and the script reads the grader from there for the "gr
 scope line, and the record's `family`/`model`. A skipped seat is now called out in the report, not
 just in a log line. The same fix corrected a quieter bug beside it: pacing used the **first
 requested** family's ceiling, so a solo OpenAI run paced itself against Gemini's the moment Gemini
-was declared and unkeyed. `calib-subtle-path.json` was corrected by hand (`seatNote`);
-`calib-subtle-cache.json` was run with `FELIX_JUDGE_FAMILY=openai`, so its label was already true.
+was declared and unkeyed. `measurements/calib-subtle-path.json` was corrected by hand (`seatNote`);
+`measurements/calib-subtle-cache.json` was run with `FELIX_JUDGE_FAMILY=openai`, so its label was already true.
 Records written from here on carry `seats` inline, so the mismatch is visible rather than assumed.
 
 #### The subtle class, measured — 2026-08-14. The cap was never the control here.
 
 `subtle-cache` was frozen (fingerprint `c4defc9849a5…`, unchanged from calibration) and rolled
 **598 times** — the k this script's own estimator prescribes — through the solo OpenAI seat at
-temperature 0. Record: `variance-2026-08-14-subtle-cache-openai-solo.json`.
+temperature 0. Record: `measurements/variance-2026-08-14-subtle-cache-openai-solo.json`.
 
 | | decisive case (600 rolls) | **subtle case (598 rolls)** |
 |---|---|---|
